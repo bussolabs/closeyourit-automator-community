@@ -67,6 +67,19 @@ allowBuilds:
 # critical, CWE-1321/94): the `filename` option of `pool.run()` read from a polluted
 # Object.prototype makes it load an attacker's worker (RCE). Forces the fixed 2.1.2, a patch of the
 # same 2.1.x series. See CYAU-231.
+#
+# Accepted risk, no override: picomatch 4.0.5 is reported for ReDoS through single-branch
+# repeated extglobs such as `+(*)` (CVE-2026-112366, GHSA-fc5q-39xc-vjpf, high, CWE-1333).
+# No fixed version exists: the advisory covers `<= 4.0.7` (the npm `latest`) with no patched
+# version, and on 2026-11-18 GitHub withdrew it as "not a security issue" (micromatch/picomatch#235).
+# It is the only picomatch in the lockfile, reached by vitest/vite/tinyglobby in the test toolchain
+# and by @oclif/core -> tinyglobby, so it also ships in the installed CLI. There @oclif/core 5.1.12
+# (lib/config/plugin.js) calls tinyglobby only to discover commands, with its fixed GLOB_PATTERNS
+# under the commands directory (this package sets no `oclif.commandDiscovery`); src/ never calls
+# picomatch, tinyglobby or minimatch, so no external input ever becomes a glob. Removing it would
+# remove vitest and @oclif/core; forcing another library could break both for no clear gain.
+# Next step: when a picomatch release fixes it, or the scanner keeps reporting a withdrawn
+# advisory, force the fixed version here or dismiss the alert, citing this note. See CYAU-334.
 overrides:
   "brace-expansion@<2.1.7": "2.1.7"
   "brace-expansion@>=5.0.0 <5.0.12": "5.0.12"

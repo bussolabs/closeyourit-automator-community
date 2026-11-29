@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.69.11] - 2026-11-29
+
+### Security
+
+- **Scritta la decisione sulla falla segnalata nella libreria che confronta nomi di file.** Una correzione non esiste ancora. La libreria resta com'è: il programma installato la usa solo con schemi fissi per trovare i propri comandi. Le regole di sicurezza delle dipendenze spiegano la scelta e cosa fare quando esce la correzione; nessuna versione installata cambia. (CYAU-334)
+
 ## [0.69.10-beta.1] - 2026-11-28
 
 ### Changed
