@@ -13,6 +13,11 @@ export function bindReleaseAuthority(action: Action, release?: {version: string;
   })})
 }
 
+/** CYAU-342 — the version number the server assigned to this session, as bound above; never read from output. */
+export function assignedReleaseVersion(action: Action): string | undefined {
+  return (action as Action & {[RELEASE_AUTHORITY]?: ReleaseAuthority})[RELEASE_AUTHORITY]?.version
+}
+
 /** Bind trusted hook exceptions to the host-issued phase, ticket and checkout. */
 export function sessionSettings(settingsPath: string, action: Action, cwd: string): Record<string, unknown> {
   const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'))

@@ -45,6 +45,7 @@ import {type ExecutionPhase} from './phase-profile'
 import {resolveFlowConcurrency, runFlowPool} from './flow-engine'
 import {type PreflightStop} from './heartbeat'
 import {skillsModeEnabled, updateDrainPath} from './paths'
+import {assignedReleaseVersion} from './session-settings'
 import {updateDrainPending} from './update-drain'
 import {describeRuntimeFailure, isRuntimeCredentialFailure} from './runtime-failure'
 import {agentRuntimeReadiness} from './runtime-probe'
@@ -1166,7 +1167,8 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
         const resumeBroke = (raw: RunResult): boolean => {
           if (raw.status === 'timeout') return false
           if (raw.status === 'failure') return !raw.quotaLimit
-          return workflowDelivery !== undefined && !parseWorkflowResultDetailed(raw.stdout, workflowDelivery.executionPhase).value
+          return workflowDelivery !== undefined &&
+            !parseWorkflowResultDetailed(raw.stdout, workflowDelivery.executionPhase, undefined, assignedReleaseVersion(effectiveAction)).value
         }
         // CYAU-353 — the correction the next round of the loop runs instead of a new session: the same conversation is
         // resumed with the list of format errors, and asked to rewrite only its result.
@@ -1264,7 +1266,8 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
                 const measured = workflowDelivery.executionPhase === 'autopilot' && ticketRun !== undefined
                   ? {headSha: observedHeadSha(ticketRun.authorizedCwd), changedFiles: changedFilesSinceBase(ticketRun.authorizedCwd, 'origin/HEAD')}
                   : undefined
-                const corrected = parseWorkflowResultDetailed(sessionRaw.stdout, workflowDelivery.executionPhase, measured)
+                const corrected = parseWorkflowResultDetailed(sessionRaw.stdout, workflowDelivery.executionPhase, measured,
+                                                              assignedReleaseVersion(effectiveAction))
                 if (!corrected.value) {
                   discarded = 'corrected result still unreadable'
                   correctionIssues = corrected.issues
@@ -1314,7 +1317,9 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
               const measured = workflowDelivery.executionPhase === 'autopilot' && ticketRun !== undefined
                 ? {headSha: observedHeadSha(ticketRun.authorizedCwd), changedFiles: changedFilesSinceBase(ticketRun.authorizedCwd, 'origin/HEAD')}
                 : undefined
-              const parsedResult = parseWorkflowResultDetailed(raw.stdout, workflowDelivery.executionPhase, measured)
+              // CYAU-342 — the number the server assigned decides whether a stable tag may close the staging step.
+              const parsedResult = parseWorkflowResultDetailed(raw.stdout, workflowDelivery.executionPhase, measured,
+                                                               assignedReleaseVersion(effectiveAction))
               const structured = parsedResult.value
               // The reviewer is the engine the server names (CYAU-226), on both paths (the diff review is run by the
               // cycle with the same selection). Without a name: the other runtime, or the same one when the machine

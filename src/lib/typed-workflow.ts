@@ -369,28 +369,41 @@ const Autopilot = z
 // diagnosis was right and complete, and it only reached the log). The released branch still requires a
 // string with its pattern, so no release can declare itself done without a tag; and `blocked` requires
 // `reason`, as already for the autopilot — a block without a reason is not auditable.
-const CloserStaging = z
-  .object({
-    code: NonEmpty,
-    state: z.enum(['staging-released', 'blocked']),
-    tag: z.string().nullable().optional(),
-    commit: z.string().optional(),
-    reason: z.string().optional(),
-  })
-  .passthrough()
-  .superRefine((value, ctx) => {
-    if (value.state === 'staging-released' && (typeof value.tag !== 'string' || !STAGING_TAG.test(value.tag))) {
-      fail(ctx, ['tag'], 'tag vX.Y.Z-beta.N richiesto per staging-released')
-    }
-    // Only on the released branch: a closer that STOPS has produced no commit, and requiring it
-    // there would lose the reason for the block — it already happened once (CYRA-296).
-    if (value.state === 'staging-released' && (typeof value.commit !== 'string' || !COMMIT_SHA.test(value.commit))) {
-      fail(ctx, ['commit'], 'commit (40 esadecimali minuscoli) richiesto per staging-released')
-    }
-    if (value.state === 'blocked' && (typeof value.reason !== 'string' || value.reason.trim().length === 0)) {
-      fail(ctx, ['reason'], 'reason richiesto per blocked')
-    }
-  })
+//
+// CYAU-342 — on a site without a staging environment the staging step publishes the stable number, and the
+// beta-only shape stopped every one of those works here. A stable number passes ONLY when it is the very number
+// the server assigned to this release (`assignedTag`, from the lease, never from the result): the server knows
+// which projects have staging and hands them a beta, so a stable tag there is still refused. Without an assigned
+// stable number — every project with staging, or a server not yet updated — the rule is the old one.
+function closerStaging(assignedTag?: string) {
+  const stable = assignedTag !== undefined && PRODUCTION_TAG.test(assignedTag) ? assignedTag : undefined
+  return z
+    .object({
+      code: NonEmpty,
+      state: z.enum(['staging-released', 'blocked']),
+      tag: z.string().nullable().optional(),
+      commit: z.string().optional(),
+      reason: z.string().optional(),
+    })
+    .passthrough()
+    .superRefine((value, ctx) => {
+      if (value.state === 'staging-released' &&
+          (typeof value.tag !== 'string' || !(STAGING_TAG.test(value.tag) || value.tag === stable))) {
+        fail(ctx, ['tag'], stable
+          ? `tag vX.Y.Z-beta.N o il numero assegnato ${stable} richiesto per staging-released`
+          : 'tag vX.Y.Z-beta.N richiesto per staging-released')
+      }
+      // Only on the released branch: a closer that STOPS has produced no commit, and requiring it
+      // there would lose the reason for the block — it already happened once (CYRA-296).
+      if (value.state === 'staging-released' && (typeof value.commit !== 'string' || !COMMIT_SHA.test(value.commit))) {
+        fail(ctx, ['commit'], 'commit (40 esadecimali minuscoli) richiesto per staging-released')
+      }
+      if (value.state === 'blocked' && (typeof value.reason !== 'string' || value.reason.trim().length === 0)) {
+        fail(ctx, ['reason'], 'reason richiesto per blocked')
+      }
+    })
+}
+const CloserStaging = closerStaging()
 const CloserProduction = z
   .object({
     code: NonEmpty,
@@ -610,8 +623,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /** Schema of the phase, or of the version declared by the candidate; `null` if the pair does not exist. */
-function schemaFor(candidate: Record<string, unknown>, phase: ExecutionPhase): z.ZodTypeAny | null {
+function schemaFor(candidate: Record<string, unknown>, phase: ExecutionPhase, assignedTag?: string): z.ZodTypeAny | null {
   const version = candidate.contract_version
+  // The staging closer has the same shape in every known version: only the assigned number changes what it accepts.
+  if (phase === 'closer_staging' && assignedTag !== undefined && (version === undefined || version === 2 || version === 3)) {
+    return closerStaging(assignedTag)
+  }
   if (version === undefined) return SCHEMAS[phase]
   // CYAU-188: v2 applies to EVERY phase, not only planner/autopilot — with the other two the declared
   // contract was read as unknown and the delivery went back to the queue for nothing. A declared and
@@ -684,7 +701,12 @@ function withMeasuredFacts(object: Record<string, unknown>, measured?: MeasuredD
   return {...result, work_report: filled}
 }
 
-export function parseWorkflowResultDetailed(stdout: string, phase: ExecutionPhase, measured?: MeasuredDelivery): WorkflowParseOutcome {
+/**
+ * `assignedTag` is the version number the server put on the lease (CYAU-342): trusted, unlike anything the result
+ * says about itself. Only the staging closer reads it.
+ */
+export function parseWorkflowResultDetailed(stdout: string, phase: ExecutionPhase, measured?: MeasuredDelivery,
+                                            assignedTag?: string): WorkflowParseOutcome {
   // Real wire result (CYAU-97): per-PHASE schema (signed in the claim), with the real skill contracts. The 5
   // phases have distinct schemas; the server revalidates, so the parse is lenient (`.passthrough()`).
   let closest: string[] | undefined
@@ -693,7 +715,7 @@ export function parseWorkflowResultDetailed(stdout: string, phase: ExecutionPhas
     // single issue ("expected object") it would hide the real object, the one explaining what is wrong.
     if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) continue
     const object = withMeasuredFacts(withKnownWorkReportKeys(withReasonFromSummary(withContractVersion(candidate as Record<string, unknown>))), measured)
-    const schema = schemaFor(object, phase)
+    const schema = schemaFor(object, phase, assignedTag)
     let issues: string[]
     if (schema) {
       const parsed = schema.safeParse(object, {reportInput: true})
@@ -710,8 +732,8 @@ export function parseWorkflowResultDetailed(stdout: string, phase: ExecutionPhas
   return {value: null, issues: closest ?? [NO_JSON_OBJECT_ISSUE]}
 }
 
-export function parseWorkflowResult(stdout: string, phase: ExecutionPhase): Record<string, unknown> | null {
-  return parseWorkflowResultDetailed(stdout, phase).value
+export function parseWorkflowResult(stdout: string, phase: ExecutionPhase, assignedTag?: string): Record<string, unknown> | null {
+  return parseWorkflowResultDetailed(stdout, phase, undefined, assignedTag).value
 }
 
 /** CYAU-353 — how many format errors the correction request carries, and how long each can be. */
@@ -923,6 +945,10 @@ function reviewCriteria(phase: ExecutionPhase, state?: unknown, gate?: unknown, 
         'Su un repository senza canale di prova il lavoro viene solo unito al ramo principale e nessuna ' +
           'etichetta viene creata: il campo tag riporta comunque il numero assegnato dal sistema. Un numero ' +
           'di prova accanto a «nessuna etichetta creata» non è una contraddizione e non è un rilievo.',
+        // CYAU-342 — the local check lets a stable number through only when the server assigned that number.
+        'Su un sito senza ambiente di prova il passo di prova pubblica il numero stabile vX.Y.Z assegnato dal ' +
+          'sistema, e il controllo locale lo ha già confrontato con quello: un numero stabile in questa fase è ' +
+          'normale e non è un rilievo.',
       )
     }
     return criteria

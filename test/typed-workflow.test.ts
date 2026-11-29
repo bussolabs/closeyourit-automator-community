@@ -337,6 +337,15 @@ describe('typed workflow', () => {
     expect(production).not.toContain('senza canale di prova')
   })
 
+  // CYAU-342 — a site without staging publishes the stable number at the staging step: not a defect to bounce.
+  it('tells the staging reviewer that a stable number on a site without staging is normal', () => {
+    const prompt = buildWorkflowReviewPrompt('closer_staging', {code: 'CYAU-342', state: 'staging-released', tag: 'v1.4.0'})
+    expect(prompt).toContain('senza ambiente di prova')
+    expect(prompt).toContain('numero stabile in questa fase è normale')
+    const production = buildWorkflowReviewPrompt('closer_production', {code: 'CYAU-342', state: 'production-released'})
+    expect(production).not.toContain('senza ambiente di prova')
+  })
+
   // CYAU-201 — since September 3rd 41% of the plans were rejected, almost always for minor inconsistencies: a file
   // not listed, the order of two steps, a count of l10n keys. Every "no" redoes the plan from scratch and after
   // two in a row the ticket asks for a person. The planner criterion allowed `changes_requested` for
@@ -598,6 +607,58 @@ describe('release commit (CYRA-606)', () => {
     const fermo = JSON.stringify({code: 'CYAU-1', state: 'blocked', reason: 'staging rosso', tag: null})
     expect(parseWorkflowResult(fermo, 'closer_staging')).not.toBeNull()
     expect(parseWorkflowResult(fermo, 'closer_production')).not.toBeNull()
+  })
+})
+
+// CYAU-342 — a site without a staging environment publishes the stable number at the staging step, and the
+// beta-only check stopped those works as "not interpretable". The stable number passes only when the server
+// assigned it to this release: the result's own word is never enough.
+describe('stable number at the staging step (CYAU-342)', () => {
+  const SHA = '3f2a91c0d4e6b8079a1c5f3d2e7b4a6c8d0f1e29'
+  const release = (tag: unknown, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({code: 'CYAU-1', state: 'staging-released', tag, commit: SHA, ...extra})
+
+  it('accepts the stable number the server assigned to a site without staging', () => {
+    expect(parseWorkflowResult(release('v1.4.0'), 'closer_staging', 'v1.4.0')).not.toBeNull()
+    expect(parseWorkflowResult(release('v1.4.0', {contract_version: 2}), 'closer_staging', 'v1.4.0')).not.toBeNull()
+  })
+
+  // A project WITH staging gets a beta from the server: a stable tag there stays refused, as before.
+  it('refuses a stable number when the server assigned a beta, or assigned nothing', () => {
+    expect(parseWorkflowResult(release('v1.4.0'), 'closer_staging', 'v1.4.0-beta.1')).toBeNull()
+    expect(parseWorkflowResult(release('v1.4.0'), 'closer_staging')).toBeNull()
+  })
+
+  it('refuses a stable number other than the one assigned', () => {
+    expect(parseWorkflowResult(release('v1.4.1'), 'closer_staging', 'v1.4.0')).toBeNull()
+  })
+
+  it('still accepts a beta number, with or without an assigned number', () => {
+    expect(parseWorkflowResult(release('v1.4.0-beta.1'), 'closer_staging')).not.toBeNull()
+    expect(parseWorkflowResult(release('v1.4.0-beta.1'), 'closer_staging', 'v1.4.0-beta.1')).not.toBeNull()
+  })
+
+  it('refuses every other shape, even when it is the assigned one', () => {
+    for (const malformed of ['v1.4.0-alpha.1', '1.4.0', 'v1.4', 'v1.4.0.0', 'v1.4.0-rc.1', 'v1.4.0-beta', null]) {
+      expect(parseWorkflowResult(release(malformed), 'closer_staging', 'v1.4.0'), String(malformed)).toBeNull()
+    }
+    expect(parseWorkflowResult(release('v1.4.0-alpha.1'), 'closer_staging', 'v1.4.0-alpha.1')).toBeNull()
+  })
+
+  it('still requires the commit next to a stable number', () => {
+    const withoutCommit = JSON.stringify({code: 'CYAU-1', state: 'staging-released', tag: 'v1.4.0'})
+    expect(parseWorkflowResult(withoutCommit, 'closer_staging', 'v1.4.0')).toBeNull()
+    expect(parseWorkflowResult(release('v1.4.0', {commit: '3f2a91c0'}), 'closer_staging', 'v1.4.0')).toBeNull()
+  })
+
+  it('says which number it expected when it refuses', () => {
+    const outcome = parseWorkflowResultDetailed(release('v1.4.1'), 'closer_staging', undefined, 'v1.4.0')
+    expect(outcome.issues).toContain('tag: tag vX.Y.Z-beta.N o il numero assegnato v1.4.0 richiesto per staging-released')
+  })
+
+  it('leaves the production step as it was', () => {
+    const production = JSON.stringify({code: 'CYAU-1', state: 'production-released', tag: 'v1.4.0-beta.1', awaiting_human_approval: true, commit: SHA})
+    expect(parseWorkflowResult(production, 'closer_production', 'v1.4.0-beta.1')).toBeNull()
   })
 })
 

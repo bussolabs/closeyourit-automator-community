@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.69.12] - 2026-11-29
+
+### Fixed
+
+- **I siti senza ambiente di prova superano il passo di prova.** Su questi siti il passo pubblica il numero stabile: ora la macchina lo accetta, se è il numero che il server ha dato a quel rilascio. Dove la prova esiste resta rifiutato, come gli altri formati e il commit mancante. Serve anche il ritocco del server. (CYAU-342)
+
 ## [0.69.11] - 2026-11-29
 
 ### Security

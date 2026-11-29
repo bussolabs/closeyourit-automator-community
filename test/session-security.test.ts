@@ -2,7 +2,7 @@ import {afterEach, describe, expect, it} from 'vitest'
 import {mkdtempSync, mkdirSync, writeFileSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {bindReleaseAuthority, sessionSettings} from '../src/lib/session-settings'
+import {assignedReleaseVersion, bindReleaseAuthority, sessionSettings} from '../src/lib/session-settings'
 import {PlaybookSchema} from '../src/lib/schema'
 import {evaluate} from '../assets/guardrails/hooks/block-indirect-exec.mjs'
 
@@ -65,5 +65,17 @@ describe('host-issued session authority', () => {
     }
     expect(context({...assigned, run: 'retry'}).release).toMatchObject({version: 'v1.2.3', sha: 'a'.repeat(40)})
     expect(context(JSON.parse(JSON.stringify(assigned))).release).toBeUndefined()
+  })
+
+  // CYAU-342 — the staging check trusts this number to let a stable tag through: it must come from the host only.
+  it('reads the assigned number through runner copies but never from JSON input', () => {
+    const action = PlaybookSchema.parse({version: 1, actions: {release: {
+      type: 'claude', schedule: 'every 1m', run: 'release', containment: 'strong',
+      skill: {command: '/closeyourit-skills:closer-staging', args: 'CYRA-1', plugin_dir: '/plugin'},
+    }}}).actions.release
+    const assigned = bindReleaseAuthority(action, {version: 'v1.2.3'})
+    expect(assignedReleaseVersion({...assigned, cwd: '/worktree'})).toBe('v1.2.3')
+    expect(assignedReleaseVersion(JSON.parse(JSON.stringify(assigned)))).toBeUndefined()
+    expect(assignedReleaseVersion(action)).toBeUndefined()
   })
 })
