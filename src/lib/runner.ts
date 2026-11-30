@@ -12,7 +12,7 @@ import {CLAUDE_MODEL, CODEX_MODEL} from './models'
 import {type AgentRuntime, ClaudeRuntime, CodexRuntime, SpawnRuntime} from './runtime'
 import {type AgentRunResult, normalizeAgentResult} from './agent-result'
 import {acquire, type IsAlive, release} from './lock'
-import {appendLogFooter, boundedExcerpt, prune} from './logger'
+import {appendLogFooter, boundedExcerpt, openLog, prune} from './logger'
 import {type SecretCapabilities} from './env-capabilities'
 import {type GithubTokenFetcher} from './github-token'
 import {ErrorCodes} from '../errors/error-codes'
@@ -39,7 +39,7 @@ import {runOpencodeResultReview} from './review-execution'
 import {type ReviewerId} from './route'
 import {
   cycleLimitBlockedResult, HOST_SYNTHETIC_REVIEW_SUMMARY, PHASES_WITHOUT_REVIEW_SESSION, SERVER_CHECKED_REVIEW_SUMMARY,
-  syntheticBlockedResult,
+  stagingReworkResult, syntheticBlockedResult,
 } from './unparsable-result'
 import {type ExecutionPhase} from './phase-profile'
 import {resolveFlowConcurrency, runFlowPool} from './flow-engine'
@@ -156,6 +156,24 @@ export interface ActionPreflightDecision {
    * once the action is over, on every way out — success, failure, stop or exception. Never throws.
    */
   disposeSessionFiles?: () => void
+  /**
+   * CYAU-360 — the staging release has corrections to make, which it cannot write. The runner starts NO session: it
+   * delivers the host-built block instead (`stagingReworkResult`).
+   */
+  stagingRework?: StagingRework
+}
+
+/**
+ * CYAU-360 — the preflight decided to send a staging release with corrections to make back to the writing phase: the
+ * first time for this work on this machine. Afterwards the preflight sets none and the session starts as today.
+ */
+export interface StagingRework {
+  /** The corrections asked, one line each: they go into the reason the server shows, and to the writing round. */
+  findings: string[]
+  /** Writes the durable one-send-back mark and the corrections; throws when it cannot, and then nothing is delivered. */
+  markSentBack(): void
+  /** Notes that the server accepted the send-back: a later `budget_from` is someone restarting the work. Throws on failure. */
+  confirmSentBack?(): void
 }
 
 /**
@@ -824,6 +842,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
       let workflowDelivery: WorkflowDelivery | undefined
       let ticketAttempt: TicketAttemptSink | undefined
       let recoveredRetryPrompt: string | undefined
+      let stagingRework: StagingRework | undefined
       if (opts.preflight) {
         let decision: ActionPreflightDecision
         try {
@@ -881,6 +900,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
         ticketRun = decision.ticketRun
         workflowDelivery = decision.workflowDelivery
         ticketAttempt = decision.ticketAttempt
+        stagingRework = decision.stagingRework
       }
       // Shutdown can arrive while the preflight waits for I/O. Do not start a new process after the abort;
       // any lease already acquired must be released explicitly because the runtime will not take charge of it.
@@ -889,6 +909,96 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
         await workflowDelivery?.reportFailure?.('service stopping: session not started').catch(() => undefined)
         if (executionLease) await executionLease.release().catch(() => undefined)
         return 'stop'
+      }
+      // CYAU-360 — a staging release with corrections to make starts NO session, on any way out below: it cannot write
+      // the fix, and a release would publish the refused commit. The lease is attested, then the one-send-back mark and
+      // the corrections are written durably, then the host-built block is delivered. A failure before the delivery
+      // stops here with its reason on the attempt; an uncertain delivery keeps the mark (the next staging claim starts
+      // the session as today, never a second send-back).
+      if (stagingRework && workflowDelivery) {
+        const rework = stagingRework
+        const delivery = workflowDelivery
+        const stopRework = async (reason: string, phase: string): Promise<'continue'> => {
+          await ticketRun?.block().catch(() => undefined)
+          await delivery.reportFailure?.(reason).catch(() => undefined)
+          await executionLease?.release().catch(() => undefined)
+          preflightStopped.push({name, state: 'blocked', reason, audit: [{phase, state: 'failed', reason}]})
+          updateAction(state, name, {last_run: nowIso, last_status: 'skipped'})
+          return 'continue'
+        }
+        const ticketCode = delivery.ticketCode ?? claimedTicket
+        if (!ticketCode) {
+          return stopRework('rilascio di prova con correzioni richieste senza codice ticket: rilascio non avviato (fail-closed)', 'classification')
+        }
+        if (!executionLease || !(await attestExecutionLease(executionLease, opts.signal))) {
+          return stopRework('lease ticket non riattestabile prima del ritorno alla scrittura: rilascio non avviato (fail-closed)', 'lease')
+        }
+        try {
+          rework.markSentBack()
+        } catch {
+          return stopRework('segno del ritorno alla scrittura non scrivibile: rilascio di prova non avviato (fail-closed)', 'classification')
+        }
+        const implementer = effectiveAction.type === 'codex' ? 'codex' : 'claude'
+        const reviewer: ReviewerId = delivery.reviewer ??
+          (delivery.reviewMode === 'same' ? implementer : implementer === 'claude' ? 'codex' : 'claude')
+        let logPath = ''
+        try {
+          const log = openLog(opts.logDir, logName, opts.now)
+          log.header({
+            type: 'host', command: 'staging rework (send-back)',
+            cwd: ticketRun?.authorizedCwd ?? effectiveAction.cwd ?? '', start: opts.now,
+          })
+          logPath = log.path
+        } catch {
+          // The delivery record says the log could not be written (`logAppended: false`).
+        }
+        const observed = ticketRun ? observedHeadSha(ticketRun.authorizedCwd) : undefined
+        let delivered: AttemptDeliveryResult
+        try {
+          delivered = await delivery.deliver({
+            runtime: implementer,
+            reviewer_runtime: reviewer,
+            result: stagingReworkResult({code: ticketCode, findings: rework.findings}),
+            review: {status: 'accepted', depth: 'result', summary: HOST_SYNTHETIC_REVIEW_SUMMARY},
+            ...(observed ? {observed: {head_sha: observed}} : {}),
+          })
+        } catch {
+          delivered = {outcome: 'unavailable'}
+        }
+        const accepted = delivered.outcome === 'ok'
+        if (accepted) {
+          try {
+            rework.confirmSentBack?.()
+          } catch {
+            // The mark stays, with the longer margin: a restart right after the send-back is not told apart.
+          }
+        }
+        const errorCode = accepted ? null
+          : delivered.outcome === 'rejected' ? ErrorCodes.Workflow.rejected : ErrorCodes.Workflow.undelivered
+        const raw: RunResult = {
+          status: accepted ? 'success' : 'failure', exitCode: accepted ? 0 : 1, errorCode,
+          durationMs: 0, logPath, stdout: '', stdoutTruncated: false,
+        }
+        const record = recordDelivery(delivery, {
+          outcome: delivered.outcome, errorCode, reviewStatus: 'accepted',
+          attemptStatus: delivered.outcome === 'ok' ? delivered.attempt?.status : undefined,
+          httpStatus: delivered.status,
+          serverErrorCode: delivered.outcome === 'rejected' ? delivered.code : undefined,
+          raw, syntheticResult: 'staging-send-back',
+        })
+        if (accepted && delivery.afterAccepted) await delivery.afterAccepted().catch(() => undefined)
+        else await ticketRun?.block().catch(() => undefined)
+        await executionLease.release().catch(() => undefined)
+        const reworkResult = normalizeAgentResult({runtime: 'staging-rework', action: name, result: raw})
+        updateAction(state, name, {
+          last_run: nowIso, last_status: raw.status, last_duration_ms: 0,
+          last_exit_code: raw.exitCode, last_error_code: raw.errorCode, last_result: reworkResult,
+        })
+        executed.push({
+          name, status: raw.status, errorCode, durationMs: 0, logPath, result: reworkResult, delivery: record,
+        })
+        persistState(opts.stateFile, state)
+        return 'continue'
       }
       // CYAU-285 — the conversation of this ticket phase, keyed by ticket and phase (a restart claims the ticket with
       // a new run identity). Only phase skill sessions have one: they are the sessions a restart can interrupt.

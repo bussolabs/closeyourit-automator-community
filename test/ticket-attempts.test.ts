@@ -4,9 +4,11 @@ import * as path from 'node:path'
 import {afterAll, describe, expect, it} from 'vitest'
 import {
   addTicketAttemptCost,
+  confirmStagingSendBack,
   DEFAULT_MAX_TICKET_ATTEMPTS,
   evaluateTicketAttempts,
   listTicketAttempts,
+  markStagingSendBack,
   maxTicketAttempts,
   ownedByThisUser,
   readTicketAttempts,
@@ -16,6 +18,8 @@ import {
   scanTicketAttempts,
   setAsideCorruptTicketAttempts,
   settleQuotaPause,
+  STAGING_SEND_BACK_CLOCK_MARGIN_MS,
+  STAGING_SEND_BACK_UNCONFIRMED_MS,
   syncDirectoryStrict,
   ticketAttemptsPath,
   type TicketAttemptsWriteIo,
@@ -568,5 +572,214 @@ describe('restartedByPerson — after a round-limit block', () => {
     resetTicketAttempts('CYAU', 'CYAU-306', dir, at('2026-11-09T12:01:00.000Z'))
     const restarted = readTicketAttempts('CYAU', 'CYAU-306', dir).record
     expect(evaluateTicketAttempts(restarted, 3, 'autopilot')).toMatchObject({outcome: 'admit', attempts: 0})
+  })
+})
+
+// CYAU-360 — the staging release is sent back to the writing phase at most once per work. The mark lives in the same
+// durable record, survives the round trip through the writing phase, and only a person's Retry clears it. The
+// corrections travel next to it, for the writing round only.
+describe('staging send-back mark (CYAU-360)', () => {
+  const T0 = '2026-11-30T09:00:00.000Z'
+  const SENT = '2026-11-30T10:00:01.000Z'
+  // The server moves `budget_from` while it registers the send-back (its rework clears the block): before the answer.
+  const AFTER_SEND_BACK = '2026-11-30T10:00:01.500Z'
+  const CONFIRMED = '2026-11-30T10:00:02.000Z'
+  const RETRY = '2026-11-30T12:00:00.000Z'
+  const FINDINGS = ['Manca il test del caso vuoto', 'Nome sbagliato']
+
+  function stagingClaim(dir: string, budgetFrom: unknown = T0, now = '2026-11-30T10:00:00.000Z') {
+    return recordTicketAttempt({project: 'CYAU', ticket: 'CYAU-360', phase: 'closer_staging', budgetFrom, now: at(now)}, dir)
+  }
+
+  function writingClaim(dir: string, budgetFrom: unknown = AFTER_SEND_BACK, now = '2026-11-30T11:00:00.000Z') {
+    return recordTicketAttempt({project: 'CYAU', ticket: 'CYAU-360', phase: 'autopilot', budgetFrom, now: at(now)}, dir)
+  }
+
+  it('is written durably next to the count, with the corrections, without touching the count', () => {
+    const dir = tempDir()
+    stagingClaim(dir)
+    const marked = markStagingSendBack('CYAU', 'CYAU-360', FINDINGS, dir, at('2026-11-30T10:00:01.000Z'))
+    expect(marked).toMatchObject({
+      phase: 'closer_staging', attempts: 1, staging_send_back: {at: '2026-11-30T10:00:01.000Z'}, staging_findings: FINDINGS,
+    })
+    expect(readTicketAttempts('CYAU', 'CYAU-360', dir).record).toEqual(marked)
+  })
+
+  // Mark written, delivery accepted: the server's own move (AFTER_SEND_BACK) falls between the two.
+  function sendBack(dir: string) {
+    markStagingSendBack('CYAU', 'CYAU-360', FINDINGS, dir, at(SENT))
+    return confirmStagingSendBack('CYAU', 'CYAU-360', dir, at(CONFIRMED))
+  }
+
+  it('survives the phase changes and the reset the send-back itself causes', () => {
+    const dir = tempDir()
+    stagingClaim(dir)
+    expect(sendBack(dir).staging_send_back).toEqual({at: SENT, delivered_at: CONFIRMED})
+    // Next claim: the writing phase. The send-back moved `budget_from`, which reads like a Retry to the count.
+    let record = readTicketAttempts('CYAU', 'CYAU-360', dir).record
+    expect(restartedByPerson(record, AFTER_SEND_BACK)).toBe(true)
+    resetTicketAttempts('CYAU', 'CYAU-360', dir, at('2026-11-30T11:00:00.000Z'))
+    writingClaim(dir)
+    record = readTicketAttempts('CYAU', 'CYAU-360', dir).record
+    expect(record).toMatchObject({phase: 'autopilot', attempts: 1, staging_send_back: {at: SENT, delivered_at: CONFIRMED}})
+    // Back to staging with the same budget: the mark is still there.
+    record = stagingClaim(dir, AFTER_SEND_BACK, '2026-11-30T11:30:00.000Z')
+    expect(record.staging_send_back).toEqual({at: SENT, delivered_at: CONFIRMED})
+    // Quota refunds and spend keep it too.
+    settleQuotaPause({project: 'CYAU', ticket: 'CYAU-360', quotaHit: true}, dir)
+    addTicketAttemptCost({project: 'CYAU', ticket: 'CYAU-360', cost: 0.5}, dir)
+    expect(readTicketAttempts('CYAU', 'CYAU-360', dir).record?.staging_send_back).toBeDefined()
+  })
+
+  it('AC-7: the corrections stay through the writing rounds and go at the first claim of another phase', () => {
+    const dir = tempDir()
+    stagingClaim(dir)
+    sendBack(dir)
+    resetTicketAttempts('CYAU', 'CYAU-360', dir, at('2026-11-30T11:00:00.000Z'))
+    expect(readTicketAttempts('CYAU', 'CYAU-360', dir).record?.staging_findings).toEqual(FINDINGS)
+    expect(writingClaim(dir).staging_findings).toEqual(FINDINGS)
+    // A second writing round (its review refused the first) still reads them.
+    expect(writingClaim(dir, AFTER_SEND_BACK, '2026-11-30T11:20:00.000Z').staging_findings).toEqual(FINDINGS)
+    const back = stagingClaim(dir, AFTER_SEND_BACK, '2026-11-30T11:30:00.000Z')
+    expect(back).not.toHaveProperty('staging_findings')
+    expect(back.staging_send_back).toBeDefined()
+  })
+
+  it('AC-5: a person\'s Retry clears the mark but not the corrections the writing round still needs', () => {
+    const dir = tempDir()
+    stagingClaim(dir)
+    sendBack(dir)
+    writingClaim(dir)
+    const retried = writingClaim(dir, RETRY, '2026-11-30T12:01:00.000Z')
+    expect(retried).not.toHaveProperty('staging_send_back')
+    expect(retried.staging_findings).toEqual(FINDINGS)
+  })
+
+  it('a person\'s Retry seen at a later staging claim clears it', () => {
+    const dir = tempDir()
+    stagingClaim(dir)
+    sendBack(dir)
+    stagingClaim(dir, AFTER_SEND_BACK, '2026-11-30T11:00:00.000Z')
+    const restarted = stagingClaim(dir, RETRY, '2026-11-30T12:01:00.000Z')
+    expect(restarted).not.toHaveProperty('staging_send_back')
+  })
+
+  it('AC-5: a restart before the first claim after the send-back clears it at that claim', () => {
+    const dir = tempDir()
+    stagingClaim(dir)
+    sendBack(dir)
+    // Nobody claimed the work since the send-back: the first claim already sees the person's later budget.
+    expect(writingClaim(dir, RETRY, '2026-11-30T12:01:00.000Z')).not.toHaveProperty('staging_send_back')
+  })
+
+  it('AC-2: a first claim without a readable budget_from leaves no reference that a later claim could beat', () => {
+    for (const first of [undefined, null, 'not a date']) {
+      const dir = tempDir()
+      stagingClaim(dir)
+      sendBack(dir)
+      // Called directly: `writingClaim` would turn an `undefined` budget into its default.
+      recordTicketAttempt({
+        project: 'CYAU', ticket: 'CYAU-360', phase: 'autopilot', budgetFrom: first, now: at('2026-11-30T11:00:00.000Z'),
+      }, dir)
+      // The server's own send-back move, read afterwards, is still not a restart.
+      expect(writingClaim(dir, AFTER_SEND_BACK, '2026-11-30T11:10:00.000Z').staging_send_back).toBeDefined()
+      expect(stagingClaim(dir, AFTER_SEND_BACK, '2026-11-30T11:30:00.000Z').staging_send_back).toBeDefined()
+    }
+  })
+
+  it('a server clock up to two minutes ahead does not read as a restart', () => {
+    const dir = tempDir()
+    stagingClaim(dir)
+    sendBack(dir)
+    const ahead = new Date(Date.parse(CONFIRMED) + STAGING_SEND_BACK_CLOCK_MARGIN_MS).toISOString()
+    expect(writingClaim(dir, ahead).staging_send_back).toBeDefined()
+    const past = new Date(Date.parse(CONFIRMED) + STAGING_SEND_BACK_CLOCK_MARGIN_MS + 1).toISOString()
+    expect(writingClaim(dir, past, '2026-11-30T11:10:00.000Z')).not.toHaveProperty('staging_send_back')
+  })
+
+  it('an unconfirmed delivery reads the send-back time with the request margin', () => {
+    const dir = tempDir()
+    stagingClaim(dir)
+    markStagingSendBack('CYAU', 'CYAU-360', FINDINGS, dir, at(SENT))
+    const within = new Date(Date.parse(SENT) + STAGING_SEND_BACK_UNCONFIRMED_MS).toISOString()
+    expect(stagingClaim(dir, within, '2026-11-30T11:00:00.000Z').staging_send_back).toEqual({at: SENT})
+    expect(stagingClaim(dir, RETRY, '2026-11-30T12:01:00.000Z')).not.toHaveProperty('staging_send_back')
+  })
+
+  it('an unreadable or missing budget_from never clears it', () => {
+    for (const later of [undefined, null, 'not a date']) {
+      const dir = tempDir()
+      stagingClaim(dir)
+      sendBack(dir)
+      stagingClaim(dir, AFTER_SEND_BACK, '2026-11-30T11:00:00.000Z')
+      expect(stagingClaim(dir, later, '2026-11-30T12:00:00.000Z').staging_send_back).toBeDefined()
+    }
+  })
+
+  it('confirming needs a readable mark', () => {
+    const dir = tempDir()
+    stagingClaim(dir)
+    expect(() => confirmStagingSendBack('CYAU', 'CYAU-360', dir)).toThrow()
+    fs.writeFileSync(ticketAttemptsPath('CYAU', 'CYAU-360', dir), '{rotto')
+    expect(() => confirmStagingSendBack('CYAU', 'CYAU-360', dir)).toThrow()
+  })
+
+  it('AC-6: a damaged mark reads as one already used, and the record stays readable', () => {
+    const dir = tempDir()
+    const record = stagingClaim(dir)
+    for (const mark of [true, null, {}, {at: 'ieri'}, {at: SENT, delivered_at: 3}, {at: SENT, delivered_at: 'ieri'}]) {
+      fs.writeFileSync(ticketAttemptsPath('CYAU', 'CYAU-360', dir), JSON.stringify({...record, staging_send_back: mark}))
+      const read = readTicketAttempts('CYAU', 'CYAU-360', dir)
+      expect(read.corrupt).toBe(false)
+      expect(read.record?.staging_send_back).toBeDefined()
+      expect(read.record?.staging_send_back).not.toHaveProperty('delivered_at')
+      // The next claim keeps it: still used.
+      expect(stagingClaim(dir, AFTER_SEND_BACK, '2026-11-30T11:00:00.000Z').staging_send_back).toBeDefined()
+    }
+  })
+
+  it('damaged corrections are dropped, never the record', () => {
+    const dir = tempDir()
+    const record = stagingClaim(dir)
+    for (const findings of [true, 'una', [1, 2], {}]) {
+      fs.writeFileSync(ticketAttemptsPath('CYAU', 'CYAU-360', dir), JSON.stringify({...record, staging_findings: findings}))
+      const read = readTicketAttempts('CYAU', 'CYAU-360', dir)
+      expect(read.corrupt).toBe(false)
+      expect(read.record).not.toHaveProperty('staging_findings')
+    }
+  })
+
+  it('the corrections are capped like the server\'s findings, and empty lines are dropped', () => {
+    const dir = tempDir()
+    stagingClaim(dir)
+    const many = ['', ...Array.from({length: 15}, (_, index) => `correzione ${index}`)]
+    const marked = markStagingSendBack('CYAU', 'CYAU-360', many, dir, at('2026-11-30T10:00:01.000Z'))
+    expect(marked.staging_findings).toHaveLength(10)
+    expect(marked.staging_findings?.[0]).toBe('correzione 0')
+  })
+
+  it('a failed flush throws and publishes nothing: the old record stays', () => {
+    const dir = tempDir()
+    const before = stagingClaim(dir)
+    const failing: TicketAttemptsWriteIo = {
+      makeDirectory: (directory) => { fs.mkdirSync(directory, {recursive: true}) },
+      ownsDirectory: () => false,
+      open: (file) => fs.openSync(file, 'wx', 0o600),
+      write: (fd, data) => fs.writeFileSync(fd, data, 'utf8'),
+      sync: () => { throw new Error('EIO') },
+      close: (fd) => fs.closeSync(fd),
+      rename: (from, to) => fs.renameSync(from, to),
+      syncDirectory: () => undefined,
+    }
+    expect(() => markStagingSendBack('CYAU', 'CYAU-360', FINDINGS, dir, at('2026-11-30T10:00:01.000Z'), failing))
+      .toThrow('EIO')
+    expect(readTicketAttempts('CYAU', 'CYAU-360', dir).record).toEqual(before)
+  })
+
+  it('no readable count: nothing to mark, it throws', () => {
+    const dir = tempDir()
+    expect(() => markStagingSendBack('CYAU', 'CYAU-360', FINDINGS, dir)).toThrow()
+    fs.writeFileSync(ticketAttemptsPath('CYAU', 'CYAU-360', dir), '{rotto')
+    expect(() => markStagingSendBack('CYAU', 'CYAU-360', FINDINGS, dir)).toThrow()
   })
 })

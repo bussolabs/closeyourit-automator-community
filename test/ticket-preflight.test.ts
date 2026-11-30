@@ -32,6 +32,7 @@ function hostFirstLease(phase: 'triage' | 'planner' | 'autopilot' | 'closer_stag
 }
 import {
   addTicketAttemptCost,
+  markStagingSendBack,
   readTicketAttempts,
   recordTicketAttempt,
   ticketAttemptsPath,
@@ -776,6 +777,40 @@ describe('buildTicketPreflight — wiring operativo daemon/tick', () => {
     const other = {phase: 'planner', attempt_id: 'a-1', findings: [{severity: 'major', title: 'x', detail: 'y'}]}
     await autopilotPreflight(approvedPlan, {rework: other}, otherCycle)('worker', claudeAction, queueContext)
     expect(otherCycle.prepare.mock.calls[0][0]).not.toHaveProperty('previousFindings')
+  })
+
+  // CYAU-360 — the server does not send the staging corrections to the writing round that follows a send-back: this
+  // machine kept them, and adds them to the session and to the reviewer's list, numbered the same way.
+  it('AC-7: the corrections of a staging release sent back reach the next writing session and its reviewer', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cyi-attempts-'))
+    try {
+      recordTicketAttempt({project: 'CYAU', ticket: 'CYAU-34', phase: 'closer_staging', now: instant}, dir)
+      markStagingSendBack('CYAU', 'CYAU-34', ['Manca il test del caso vuoto <b>'], dir, instant)
+      const server = {phase: 'autopilot', attempt_id: 'a-1', findings: [
+        {severity: 'minor', title: 'Trailing newline accepted', detail: 'Use an end-of-string anchor'},
+      ]}
+      const cycle = fakeTicketCycle()
+      const result = await autopilotPreflight(approvedPlan, {rework: server}, cycle, {}, {attempts: {dir}})(
+        'worker', claudeAction, queueContext)
+      expect(result.outcome).toBe('admit')
+      const run = result.action?.run ?? ''
+      expect(run).toContain('<untrusted-rework-findings>')
+      expect(run).toContain('Manca il test del caso vuoto')
+      expect(run).toContain('Trailing newline accepted')
+      expect(run).not.toContain('<b>')
+      expect(cycle.prepare.mock.calls[0][0]).toMatchObject({previousFindings: [
+        {id: 1, severity: 'major', title: expect.stringContaining('rilascio di prova'), detail: 'Manca il test del caso vuoto <b>'},
+        {id: 2, severity: 'minor', title: 'Trailing newline accepted', detail: 'Use an end-of-string anchor'},
+      ]})
+
+      // The next staging claim ends the writing round: the corrections go, the mark stays.
+      recordTicketAttempt({project: 'CYAU', ticket: 'CYAU-34', phase: 'closer_staging', now: instant}, dir)
+      const plainCycle = fakeTicketCycle()
+      await autopilotPreflight(approvedPlan, {}, plainCycle, {}, {attempts: {dir}})('worker', claudeAction, queueContext)
+      expect(plainCycle.prepare.mock.calls[0][0]).not.toHaveProperty('previousFindings')
+    } finally {
+      fs.rmSync(dir, {recursive: true, force: true})
+    }
   })
 
   // CYAU-297 — the note of the siblings already approved: untrusted data in its own block, the order outside it.
@@ -3176,6 +3211,90 @@ describe('ticket state and attempt counter — CYAU-155', () => {
       await expect(queuePreflight(candidate, {attempts: {dir, limit: 5}})('worker', claudeAction, queueTarget))
         .resolves.toMatchObject({outcome: 'stop', state: 'blocked'})
     }
+  })
+
+  // CYAU-360 — a staging release with corrections to make: the preflight says what the runner must deliver instead of
+  // the session. Once per work it goes back to the writing phase; then a person; a person's Retry allows it again.
+  describe('staging release with corrections to make (CYAU-360)', () => {
+    const rejection = {phase: 'closer_staging', findings: [
+      {severity: 'major', title: 'A person rejected the delivery and asked for this change', detail: 'Manca il test del caso vuoto'},
+    ]}
+    const staging = (workflow: Record<string, unknown>) => ({
+      ...queueCandidate,
+      workflow: {
+        ...queueCandidate.workflow, execution_phase: 'closer_staging',
+        current_plan: {...queueCandidate.workflow.current_plan, approved_at: '2026-07-13T09:00:00Z'}, ...workflow,
+      },
+    })
+    const stagingLease = {acquire: vi.fn(async () => ({
+      outcome: 'acquired' as const, runId: 'run-1',
+      lease: {renewEveryMs: 1000, renew: async () => true, release: async () => undefined},
+      attemptId: 'attempt-1', deliverAttempt: vi.fn(async () => true), ...hostFirstLease('closer_staging'),
+    }))}
+    const claim = (workflow: Record<string, unknown>, dir: string) =>
+      queuePreflight(staging(workflow), {attempts: {dir}, lease: stagingLease})('worker', claudeAction, queueTarget)
+
+    it('AC-4 without corrections: no handover, the release runs as today', async () => {
+      const result = await claim({budget_from: '2026-07-14T09:00:00.000Z'}, attemptsDir())
+      expect(result.outcome).toBe('admit')
+      expect(result.stagingRework).toBeUndefined()
+    })
+
+    it('AC-1/AC-2/AC-5 send-back, then the session as today on the same work, then send-back again after a Retry', async () => {
+      const dir = attemptsDir()
+      const first = await claim({rework: rejection, budget_from: '2026-07-14T09:00:00.000Z'}, dir)
+      expect(first.outcome).toBe('admit')
+      expect(first.stagingRework).toMatchObject({findings: [expect.stringContaining('Manca il test del caso vuoto')]})
+      first.stagingRework!.markSentBack()
+      first.stagingRework!.confirmSentBack!()
+      expect(readTicketAttempts('CYAU', 'CYAU-34', dir).record?.staging_findings)
+        .toEqual([expect.stringContaining('Manca il test del caso vuoto')])
+
+      // The server applied the send-back while registering it (its rework moved the budget, before its answer); the
+      // work comes back to staging with a new request.
+      const second = await claim({rework: rejection, budget_from: '2026-07-14T10:00:00.500Z'}, dir)
+      expect(second.outcome).toBe('admit')
+      expect(second.stagingRework).toBeUndefined()
+      expect(readTicketAttempts('CYAU', 'CYAU-34', dir).record?.staging_send_back)
+        .toEqual({at: instant.toISOString(), delivered_at: instant.toISOString()})
+
+      // A person presses Retry: the budget moves past the send-back.
+      const retried = await claim({rework: rejection, budget_from: '2026-07-14T11:00:00.000Z'}, dir)
+      expect(retried.stagingRework).toBeDefined()
+    })
+
+    it('AC-5 a Retry before any claim after the send-back makes the send-back available again', async () => {
+      const dir = attemptsDir()
+      const first = await claim({rework: rejection, budget_from: '2026-07-14T09:00:00.000Z'}, dir)
+      first.stagingRework!.markSentBack()
+      first.stagingRework!.confirmSentBack!()
+      const retried = await claim({rework: rejection, budget_from: '2026-07-14T11:00:00.000Z'}, dir)
+      expect(retried.stagingRework).toBeDefined()
+    })
+
+    it('AC-6 a damaged mark counts as used: no second send-back, the session starts as today', async () => {
+      const dir = attemptsDir()
+      const record = recordTicketAttempt({project: 'CYAU', ticket: 'CYAU-34', phase: 'closer_staging'}, dir)
+      fs.writeFileSync(ticketAttemptsPath('CYAU', 'CYAU-34', dir), JSON.stringify({...record, staging_send_back: 'rotto'}))
+      const result = await claim({rework: rejection, budget_from: '2026-07-14T09:00:00.000Z'}, dir)
+      expect(result.outcome).toBe('admit')
+      expect(result.stagingRework).toBeUndefined()
+    })
+
+    it('production releases keep today\'s path', async () => {
+      const result = await queuePreflight(
+        {...staging({rework: {...rejection, phase: 'closer_production'}}), workflow: {
+          ...staging({}).workflow, execution_phase: 'closer_production', rework: {...rejection, phase: 'closer_production'},
+        }},
+        {attempts: {dir: attemptsDir()}, lease: {acquire: vi.fn(async () => ({
+          outcome: 'acquired' as const, runId: 'run-1',
+          lease: {renewEveryMs: 1000, renew: async () => true, release: async () => undefined},
+          attemptId: 'attempt-1', deliverAttempt: vi.fn(async () => true), ...hostFirstLease('closer_production'),
+        }))}},
+      )('worker', claudeAction, queueTarget)
+      expect(result.outcome).toBe('admit')
+      expect(result.stagingRework).toBeUndefined()
+    })
   })
 
   it('workable category: a code that looks final does not stop the ticket (the category is the authority)', async () => {

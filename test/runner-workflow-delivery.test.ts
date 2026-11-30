@@ -5,7 +5,8 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import {spawnSync} from 'node:child_process'
 import {afterAll, describe, expect, it, vi} from 'vitest'
-import {runOnce} from '../src/lib/runner'
+import {runOnce, type StagingRework} from '../src/lib/runner'
+import {stagingReworkFor} from '../src/lib/ticket-preflight'
 import {type RunContext, type RunResult} from '../src/lib/executor'
 import {type ConversationStore, conversationFingerprint, recordConversation} from '../src/lib/agent-conversation'
 import {type AgentRuntime} from '../src/lib/runtime'
@@ -144,6 +145,10 @@ async function dispatch(opts: {
   afterVerificationFailure?: (summary: string) => Promise<
     {outcome: 'retry'; retryPrompt: string} | {outcome: 'complete'; runStatus: 'failure'; errorCode: string}
   >
+  /** CYAU-360: the preflight decided the staging release has corrections to make. */
+  stagingRework?: StagingRework
+  /** CYAU-360: the lease attestation before the host acts. */
+  renew?: () => Promise<boolean>
 }) {
   const s = scenario()
   const release = vi.fn(async () => undefined)
@@ -166,7 +171,8 @@ async function dispatch(opts: {
     preflight: async () => ({
       outcome: 'admit', state: 'ready', reason: 'ok', audit: [],
       ...(opts.recordSessionCost ? {ticketAttempt: {recordSessionCost: opts.recordSessionCost}} : {}),
-      executionLease: {renewEveryMs: 60_000, renew: async () => true, release},
+      executionLease: {renewEveryMs: 60_000, renew: opts.renew ?? (async () => true), release},
+      ...(opts.stagingRework ? {stagingRework: opts.stagingRework} : {}),
       ...(opts.settleQuotaPause ? {
         ticketAttempt: {recordSessionCost: () => undefined, settleQuotaPause: opts.settleQuotaPause},
       } : {}),
@@ -197,8 +203,190 @@ async function dispatch(opts: {
       },
     }),
   })
-  return {result, log: fs.readFileSync(s.logPath, 'utf8'), action: result.executed[0]}
+  return {result, log: fs.readFileSync(s.logPath, 'utf8'), action: result.executed[0], release}
 }
+
+// CYAU-360 — a staging release with corrections to make cannot write them, and must never release the refused commit.
+// The host starts no session and sends the work back to the writing phase, once per work; after that, the session as today.
+describe('runOnce — staging release with corrections to make (CYAU-360)', () => {
+  const STAGING_RESULT = {
+    code: 'CYAU-360', state: 'staging-released', tag: 'v0.70.0-beta.1', commit: 'b'.repeat(40),
+  }
+
+  /** The release session: it must never run while there are corrections to make. */
+  function releaseSession() {
+    const execute = vi.fn(() => ({
+      result: Promise.resolve<RunResult>({
+        status: 'success', exitCode: 0, errorCode: null, durationMs: 1, logPath: '', stdout: JSON.stringify(STAGING_RESULT),
+        stdoutTruncated: false,
+      }),
+      cancel: () => undefined,
+    }))
+    return {runtime: {id: 'fake-claude', healthCheck: async () => ({available: true}), execute} as AgentRuntime, execute}
+  }
+
+  function rework(markSentBack: () => void = () => undefined, confirmSentBack: () => void = () => undefined): StagingRework {
+    return {
+      findings: ['A person rejected the delivery and asked for this change: manca il test del caso vuoto'],
+      markSentBack, confirmSentBack,
+    }
+  }
+
+  it('AC-1 first time: the mark is written, then the send-back is delivered and confirmed, and no session starts', async () => {
+    const calls: string[] = []
+    const session = releaseSession()
+    const markSentBack = vi.fn(() => { calls.push('mark') })
+    const confirmSentBack = vi.fn(() => { calls.push('confirm') })
+    const deliver = vi.fn(async (): Promise<AttemptDeliveryResult> => {
+      calls.push('deliver')
+      return {outcome: 'ok', status: 200, attempt: {status: 'blocked'}}
+    })
+    const afterAccepted = vi.fn(async () => ({outcome: 'complete' as const, runStatus: 'success' as const, errorCode: null}))
+
+    const {action, release} = await dispatch({
+      stdout: '', implementer: session.runtime, executionPhase: 'closer_staging', ticketCode: 'CYAU-360',
+      deliver, afterAccepted, stagingRework: rework(markSentBack, confirmSentBack),
+    })
+
+    expect(session.execute).not.toHaveBeenCalled()
+    expect(calls).toEqual(['mark', 'deliver', 'confirm'])
+    const payload = deliver.mock.calls[0]![0] as AttemptDelivery
+    expect(payload).toMatchObject({
+      runtime: 'claude', reviewer_runtime: 'codex', review: {status: 'accepted', depth: 'result'},
+      result: {
+        code: 'CYAU-360', state: 'blocked', tag: null,
+        failure: {category: 'merge_conflict', retryable: false},
+        reason: expect.stringMatching(/^Correzione richiesta dalla rilettura, non un conflitto con main: .*manca il test/u),
+      },
+    })
+    expect(afterAccepted).toHaveBeenCalledTimes(1)
+    expect(release).toHaveBeenCalled()
+    expect(action).toMatchObject({status: 'success', errorCode: null})
+    expect(action.delivery).toMatchObject({outcome: 'ok', phase: 'closer_staging', attemptStatus: 'blocked', logAppended: true})
+    expect(fs.readFileSync(action.logPath, 'utf8')).toContain('# synthetic_result: staging-send-back')
+  })
+
+  it('AC-2/AC-3/AC-7 on the same work, with the real durable mark: send-back once, then the session as today', async () => {
+    const attempts = fs.mkdtempSync(path.join(dir, 'attempts-'))
+    const findings = [{id: 1, severity: 'major', title: 'Manca il test', detail: 'del caso vuoto'}]
+    const identity = {project: 'CYAU', ticket: 'CYAU-360'}
+    const deliver = vi.fn(async (): Promise<AttemptDeliveryResult> => ({outcome: 'ok', status: 200}))
+    const sessions: ReturnType<typeof releaseSession>[] = []
+    for (const claimedAt of ['2026-11-30T10:00:00.000Z', '2026-11-30T11:00:00.000Z']) {
+      // The claim counts the attempt (same server budget: nobody restarted the work), then the preflight decides.
+      const recorded = recordTicketAttempt({...identity, phase: 'closer_staging', budgetFrom: '2026-11-30T09:00:00.000Z',
+                                            now: new Date(claimedAt)}, attempts)
+      const decided = stagingReworkFor(findings, recorded.staging_send_back !== undefined, identity, attempts,
+                                       () => new Date(claimedAt))
+      const session = releaseSession()
+      sessions.push(session)
+      await dispatch({stdout: '', implementer: session.runtime, executionPhase: 'closer_staging', ticketCode: 'CYAU-360',
+                      deliver, ...(decided ? {stagingRework: decided} : {})})
+      if (claimedAt.startsWith('2026-11-30T10')) {
+        // AC-3/AC-7 — right after the send-back: no release started, the corrections kept for the writing round.
+        expect(session.execute).not.toHaveBeenCalled()
+        expect(readTicketAttempts('CYAU', 'CYAU-360', attempts).record?.staging_findings)
+          .toEqual(['Manca il test: del caso vuoto'])
+      }
+    }
+
+    expect(sessions.map((session) => session.execute.mock.calls.length)).toEqual([0, 1])
+    expect(deliver.mock.calls.map((call) => (call[0].result as {state: string}).state)).toEqual(['blocked', 'staging-released'])
+    expect((deliver.mock.calls[0]![0].result as {failure?: {category: string}}).failure?.category).toBe('merge_conflict')
+    expect(readTicketAttempts('CYAU', 'CYAU-360', attempts).record?.staging_send_back)
+      .toEqual({at: '2026-11-30T10:00:00.000Z', delivered_at: '2026-11-30T10:00:00.000Z'})
+  })
+
+  it('a confirmation that cannot be written does not undo an accepted send-back', async () => {
+    const session = releaseSession()
+    const afterAccepted = vi.fn(async () => ({outcome: 'complete' as const, runStatus: 'success' as const, errorCode: null}))
+
+    const {action} = await dispatch({
+      stdout: '', implementer: session.runtime, executionPhase: 'closer_staging', ticketCode: 'CYAU-360',
+      deliver: async () => ({outcome: 'ok', status: 200}), afterAccepted,
+      stagingRework: rework(() => undefined, () => { throw new Error('EIO') }),
+    })
+
+    expect(session.execute).not.toHaveBeenCalled()
+    expect(afterAccepted).toHaveBeenCalledTimes(1)
+    expect(action).toMatchObject({status: 'success', errorCode: null})
+  })
+
+  it('a mark that cannot be written stops before the delivery: nothing sent, no session, reason on the attempt', async () => {
+    const session = releaseSession()
+    const deliver = vi.fn<[AttemptDelivery], Promise<AttemptDeliveryResult>>()
+    const reportFailure = vi.fn(async () => undefined)
+
+    const {result, release} = await dispatch({
+      stdout: '', implementer: session.runtime, executionPhase: 'closer_staging', ticketCode: 'CYAU-360', deliver,
+      reportFailure, stagingRework: rework(() => { throw new Error('EIO') }),
+    })
+
+    expect(session.execute).not.toHaveBeenCalled()
+    expect(deliver).not.toHaveBeenCalled()
+    expect(reportFailure.mock.calls[0]![0]).toContain('segno del ritorno alla scrittura non scrivibile')
+    expect(release).toHaveBeenCalled()
+    expect(result.executed).toHaveLength(0)
+    expect(result.preflightStopped[0]).toMatchObject({state: 'blocked', reason: expect.stringContaining('fail-closed')})
+  })
+
+  it('a lease that cannot be re-attested: no mark, no delivery, no session', async () => {
+    const session = releaseSession()
+    const markSentBack = vi.fn()
+    const deliver = vi.fn<[AttemptDelivery], Promise<AttemptDeliveryResult>>()
+
+    const {result} = await dispatch({
+      stdout: '', implementer: session.runtime, executionPhase: 'closer_staging', ticketCode: 'CYAU-360', deliver,
+      renew: async () => false, stagingRework: rework(markSentBack),
+    })
+
+    expect(markSentBack).not.toHaveBeenCalled()
+    expect(deliver).not.toHaveBeenCalled()
+    expect(session.execute).not.toHaveBeenCalled()
+    expect(result.preflightStopped[0]!.reason).toContain('lease ticket non riattestabile')
+  })
+
+  it.each([
+    ['unavailable', {outcome: 'unavailable'} as AttemptDeliveryResult, 'C502-WORKFLOW-003'],
+    ['rejected', {outcome: 'rejected', status: 422, code: 'R422'} as AttemptDeliveryResult, 'C409-WORKFLOW-002'],
+  ])('an uncertain or refused delivery (%s) keeps the mark and starts no session this round', async (_label, outcome, code) => {
+    const session = releaseSession()
+    const markSentBack = vi.fn()
+    const confirmSentBack = vi.fn()
+    const afterAccepted = vi.fn()
+
+    const {action} = await dispatch({
+      stdout: '', implementer: session.runtime, executionPhase: 'closer_staging', ticketCode: 'CYAU-360',
+      deliver: async () => outcome, afterAccepted, stagingRework: rework(markSentBack, confirmSentBack),
+    })
+
+    expect(markSentBack).toHaveBeenCalledTimes(1)
+    expect(confirmSentBack).not.toHaveBeenCalled()
+    expect(session.execute).not.toHaveBeenCalled()
+    expect(afterAccepted).not.toHaveBeenCalled()
+    expect(action).toMatchObject({status: 'failure', errorCode: code})
+  })
+
+  it('a delivery that throws counts as undetermined, never as a session start', async () => {
+    const session = releaseSession()
+    const {action} = await dispatch({
+      stdout: '', implementer: session.runtime, executionPhase: 'closer_staging', ticketCode: 'CYAU-360',
+      deliver: async () => { throw new Error('socket hang up') }, stagingRework: rework(),
+    })
+    expect(session.execute).not.toHaveBeenCalled()
+    expect(action).toMatchObject({status: 'failure', errorCode: 'C502-WORKFLOW-003'})
+  })
+
+  it('AC-4 without corrections the release session starts as today', async () => {
+    const session = releaseSession()
+    const deliver = vi.fn(async (): Promise<AttemptDeliveryResult> => ({outcome: 'ok', status: 200}))
+
+    await dispatch({stdout: '', implementer: session.runtime, executionPhase: 'closer_staging', ticketCode: 'CYAU-360', deliver})
+
+    expect(session.execute).toHaveBeenCalledTimes(1)
+    expect(deliver.mock.calls[0]![0].result).toMatchObject({state: 'staging-released'})
+  })
+})
 
 // Seen on AAC-13: a ticket left before the session started carried no cause on the server.
 describe('runOnce — a ticket left before the session', () => {

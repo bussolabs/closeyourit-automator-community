@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.69.14] - 2026-11-30
+
+### Fixed
+
+- **Un rilascio di prova con una correzione richiesta torna alla scrittura invece di fermarsi.** La macchina rimanda il lavoro alla scrittura una volta sola, con le correzioni; dalla seconda richiesta il rilascio parte come prima. Il «Riprova» di una persona permette di nuovo il ritorno. Sul server il ritorno appare come un conflitto con main, ma il motivo dice che è una correzione. (CYAU-360)
+
 ## [0.69.13] - 2026-11-30
 
 ### Fixed

@@ -53,7 +53,43 @@ export interface TicketAttemptRecord {
    * caps the refunds: a failure mistaken for a quota limit must not retry a ticket forever.
    */
   quota_pauses?: number
+  /**
+   * CYAU-360 — this machine sent the staging release back to the writing phase once. Absent = never. It survives
+   * every phase change and every attempt reset: only a person's Retry clears it (`recordTicketAttempt`). A damaged
+   * mark reads as one already used, never as none: the record stays readable and the release starts as today.
+   */
+  staging_send_back?: StagingSendBackMark
+  /**
+   * CYAU-360 — the corrections the staging release was sent back with. The server does not hand them to the writing
+   * phase, so this machine adds them to its writing sessions; they go at the first claim of any other phase. Apart
+   * from the mark on purpose: a person's Retry clears the mark, not the corrections the writing round still needs.
+   */
+  staging_findings?: string[]
 }
+
+/**
+ * When the work was sent back (`at`, written before the delivery) and when the server confirmed it (`delivered_at`,
+ * written after an accepted delivery). The server moves `budget_from` inside that same delivery (its rework clears the
+ * block in the transaction that registers the result), so its own move is never later than `delivered_at`: a
+ * `budget_from` later than that, past the clock margin, is someone restarting the work after the send-back.
+ * Without `delivered_at` (delivery not confirmed, or its write failed) `at` stands in, with the request time added.
+ */
+export interface StagingSendBackMark {
+  at: string
+  delivered_at?: string
+}
+
+/** CYAU-360 — clock difference tolerated between this machine and the server when reading `budget_from`. */
+export const STAGING_SEND_BACK_CLOCK_MARGIN_MS = 2 * 60_000
+/** CYAU-360 — without a confirmed delivery: how long after `at` the server's own move may still land. */
+export const STAGING_SEND_BACK_UNCONFIRMED_MS = 15 * 60_000
+
+/** CYAU-360 — the same cap the server puts on review findings, per list and per line. */
+export const STAGING_SEND_BACK_FINDINGS_LIMIT = 10
+const STAGING_SEND_BACK_FINDING_CHARS = 2400
+
+/** The writing phase: the one the staging corrections are for. */
+const WRITING_PHASE = 'autopilot'
 
 /** Read outcome: `corrupt` distinguishes "no attempt yet" from "I do not know how many" (which blocks). */
 export interface TicketAttemptsRead {
@@ -224,6 +260,9 @@ function coerceRecord(raw: unknown, project: string, ticket: string): TicketAtte
   if (!finiteNonNegative(value.cost) || !finiteNonNegative(value.total_cost)) return null
   if (typeof value.first_at !== 'string' || typeof value.updated_at !== 'string') return null
   if (value.quota_pauses !== undefined && !safeCount(value.quota_pauses)) return null
+  const mark = value.staging_send_back === undefined ? undefined : coerceSendBackMark(value.staging_send_back, value.updated_at)
+  // Damaged corrections are dropped, never the record: they are what the writing round reads, not a count.
+  const findings = stagingFindings(value.staging_findings)
   return {
     project: value.project,
     ticket: value.ticket,
@@ -235,7 +274,51 @@ function coerceRecord(raw: unknown, project: string, ticket: string): TicketAtte
     first_at: value.first_at,
     updated_at: value.updated_at,
     ...(typeof value.quota_pauses === 'number' && value.quota_pauses > 0 ? {quota_pauses: value.quota_pauses} : {}),
+    ...(mark ? {staging_send_back: mark} : {}),
+    ...(findings ? {staging_findings: findings} : {}),
   }
+}
+
+/**
+ * A malformed mark reads as a mark already used (AC-6), never as no mark: a lost mark would allow a second send-back,
+ * and a whole record made unreadable would stop the work instead of letting the release start as today. A damaged
+ * `delivered_at` is dropped: `at` stands in, with the longer margin.
+ */
+function coerceSendBackMark(raw: unknown, fallbackAt: string): StagingSendBackMark {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {at: fallbackAt}
+  const value = raw as Record<string, unknown>
+  const at = typeof value.at === 'string' && Number.isFinite(Date.parse(value.at)) ? value.at : fallbackAt
+  const delivered = typeof value.delivered_at === 'string' && Number.isFinite(Date.parse(value.delivered_at))
+    ? value.delivered_at : undefined
+  return {at, ...(delivered !== undefined ? {delivered_at: delivered} : {})}
+}
+
+/** Corrections as they may be stored: non-empty lines, capped. Anything else is `undefined`. */
+function stagingFindings(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw) || !raw.every((line) => typeof line === 'string')) return undefined
+  const lines = (raw as string[]).map((line) => Array.from(line.trim()).slice(0, STAGING_SEND_BACK_FINDING_CHARS).join(''))
+    .filter((line) => line !== '').slice(0, STAGING_SEND_BACK_FINDINGS_LIMIT)
+  return lines.length > 0 ? lines : undefined
+}
+
+/** A server `budget_from` usable as a time, or `null`. */
+function budgetTime(value: unknown): string | null {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null
+}
+
+/**
+ * CYAU-360 — the mark as the next claim must keep it. A `budget_from` later than the send-back's own move (see
+ * `StagingSendBackMark`) means someone restarted the work after it, and the mark goes, whichever claim sees it first.
+ * A missing or unreadable `budget_from` never clears it, and nothing depends on what earlier claims saw.
+ */
+function carriedSendBackMark(mark: StagingSendBackMark | undefined, budgetFrom: unknown): StagingSendBackMark | undefined {
+  if (!mark) return undefined
+  const seen = budgetTime(budgetFrom)
+  if (seen === null) return mark
+  const ownMoveBy = mark.delivered_at !== undefined
+    ? Date.parse(mark.delivered_at) + STAGING_SEND_BACK_CLOCK_MARGIN_MS
+    : Date.parse(mark.at) + STAGING_SEND_BACK_UNCONFIRMED_MS
+  return Date.parse(seen) > ownMoveBy ? undefined : mark
 }
 
 /** Reads a ticket's count. Missing file = no attempt (legitimate); unreadable = `corrupt` (blocks). */
@@ -286,6 +369,8 @@ export interface RecordTicketAttemptInput {
   ticket: string
   /** Claimed phase; `null`/missing for the playbook path, which has no flow phases. */
   phase?: string | null
+  /** CYAU-360 — the server's `budget_from` of this claim: it decides whether the staging send-back mark stays. */
+  budgetFrom?: unknown
   now?: Date
 }
 
@@ -293,6 +378,7 @@ export interface RecordTicketAttemptInput {
  * Records an attempt JUST claimed, before the session starts: an attempt that then crashes must count
  * anyway, otherwise exactly the loop we want to break (fails → restarts) would stay invisible.
  * A phase different from the previous one resets the consecutive count — the flow really advanced.
+ * CYAU-360 — the staging send-back mark is NOT per phase: it crosses the round trip to the writing phase and back.
  */
 export function recordTicketAttempt(
   input: RecordTicketAttemptInput,
@@ -307,6 +393,10 @@ export function recordTicketAttempt(
   const phase = input.phase ?? null
   const previous = current.record
   const samePhase = previous !== null && previous.phase === phase
+  const mark = carriedSendBackMark(previous?.staging_send_back, input.budgetFrom)
+  // The corrections are written after the staging claim was counted: the next claim of any phase but writing means
+  // the writing round is over (or never came), and they go.
+  const findings = phase === WRITING_PHASE ? previous?.staging_findings : undefined
   const record: TicketAttemptRecord = {
     project: input.project,
     ticket: input.ticket,
@@ -319,8 +409,59 @@ export function recordTicketAttempt(
     updated_at: at,
     // The pause count belongs to the phase, like the attempts.
     ...(samePhase && previous.quota_pauses ? {quota_pauses: previous.quota_pauses} : {}),
+    ...(mark ? {staging_send_back: mark} : {}),
+    ...(findings ? {staging_findings: findings} : {}),
   }
   writeRecord(file, record)
+  return record
+}
+
+/**
+ * CYAU-360 — writes, durably and in one flush, that this machine is sending the staging release back to the writing
+ * phase, with the corrections that phase must receive. It runs BEFORE the delivery and throws on any failure
+ * (unreadable count, failed flush): then nothing is delivered. An uncertain delivery keeps the mark, so the worst case
+ * is a release session started as today, never a second send-back.
+ */
+export function markStagingSendBack(
+  project: string,
+  ticket: string,
+  findings: string[],
+  dir: string = ticketAttemptsDir(),
+  now: Date = new Date(),
+  io: TicketAttemptsWriteIo = defaultWriteIo,
+): TicketAttemptRecord {
+  const current = readTicketAttempts(project, ticket, dir)
+  if (current.corrupt || !current.record) {
+    throw new Error(`contatore tentativi del ticket ${ticket} non leggibile: segno del ritorno non scrivibile`)
+  }
+  const at = now.toISOString()
+  const {staging_findings: _previous, ...rest} = current.record
+  const kept = stagingFindings(findings)
+  const record: TicketAttemptRecord = {
+    ...rest, staging_send_back: {at}, ...(kept ? {staging_findings: kept} : {}), updated_at: at,
+  }
+  writeTicketAttemptsFile(ticketAttemptsPath(project, ticket, dir), record, io)
+  return record
+}
+
+/**
+ * CYAU-360 — the server accepted the send-back: its own `budget_from` move is behind us, so from now on a later one is
+ * someone restarting the work. Throws when there is no mark to confirm or the write fails; the caller ignores it, and
+ * the mark keeps `at` with the longer margin.
+ */
+export function confirmStagingSendBack(
+  project: string,
+  ticket: string,
+  dir: string = ticketAttemptsDir(),
+  now: Date = new Date(),
+): TicketAttemptRecord {
+  const current = readTicketAttempts(project, ticket, dir)
+  const mark = current.record?.staging_send_back
+  if (current.corrupt || !current.record || !mark) {
+    throw new Error(`segno del ritorno del ticket ${ticket} non leggibile: consegna non annotata`)
+  }
+  const record: TicketAttemptRecord = {...current.record, staging_send_back: {...mark, delivered_at: now.toISOString()}}
+  writeRecord(ticketAttemptsPath(project, ticket, dir), record)
   return record
 }
 
@@ -443,6 +584,8 @@ export function setAsideCorruptTicketAttempts(
  * Resets a ticket's attempts KEEPING the totals: used when the ticket turns out concluded, so a reopened
  * code restarts clean on the threshold. The file is deliberately NOT deleted — it would be exactly the spend of the
  * just finished ticket that disappears from `automator activity`, i.e. the data we wanted to make visible.
+ * CYAU-360 — the staging send-back mark is kept too: the send-back itself moves `budget_from`, so the reset that follows
+ * it is not a person's Retry. `recordTicketAttempt` decides when the mark goes.
  * Idempotent: no record (or unreadable record) → `null`, no invented write.
  */
 export function resetTicketAttempts(

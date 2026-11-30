@@ -15,7 +15,7 @@ import {
   PHASE_BY_DEFINITION,
   phaseFixtures,
 } from './helpers/agent-result-contract'
-import {syntheticBlockedResult} from '../src/lib/unparsable-result'
+import {stagingReworkResult, syntheticBlockedResult} from '../src/lib/unparsable-result'
 
 // Vitest twin of the Rails `spec/contracts/agent_result_v1_spec.rb` (CYAU-97): the delivery result snapshot is
 // vendored in `test/contracts/agent-result/v1` (checksum-pin twin of LOCK.json). We verify (a) the integrity
@@ -167,6 +167,16 @@ describe('contract agent-result/v1 — the host synthetic blocked (CYAU-192) val
     expect(validate(synthetic), JSON.stringify(validate.errors)).toBe(true)
     expect(synthetic).toMatchObject({code: 'CYRA-199', ...expected})
     expect(parseWorkflowResult(JSON.stringify(synthetic), phase)).not.toBeNull()
+  })
+})
+
+// CYAU-360 — the staging release with corrections to make: the host block travels on the same PUT, same schema.
+describe('contract agent-result/v1 — the staging send-back (CYAU-360) validates', () => {
+  it('send-back → closer_staging_result', () => {
+    const result = stagingReworkResult({code: 'CYAU-360', findings: ['Il test non copre il caso vuoto']})
+    const validate = validatorFor('closer_staging_result')
+    expect(validate(result), JSON.stringify(validate.errors)).toBe(true)
+    expect(parseWorkflowResult(JSON.stringify(result), 'closer_staging')).not.toBeNull()
   })
 })
 

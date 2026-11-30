@@ -57,6 +57,8 @@ import {compareBundleToPin, type BundlePinCheck} from './skills-manifest'
 import {
   addTicketAttemptCost,
   evaluateTicketAttempts,
+  markStagingSendBack,
+  confirmStagingSendBack,
   maxTicketAttempts,
   readTicketAttempts,
   recordTicketAttempt,
@@ -77,6 +79,7 @@ import {
   type ActionPreflightFn,
   type QueueClaimOutcome,
   type QueueDeferralIntent,
+  type StagingRework,
   type TicketQueueClaim,
   type TicketQueueTarget,
   type WorkflowDelivery,
@@ -668,13 +671,57 @@ export function reworkFindingsFor(raw: unknown, phase: string | undefined): Prev
 }
 
 /**
+ * CYAU-360 — the corrections asked to the staging release, which cannot write them. With none, `undefined`: the release
+ * starts as today. With some, and only the first time for this work on this machine, the runner starts no session and
+ * sends the work back to the writing phase, the mark and the corrections written durably just before the delivery.
+ * Once the mark is there (or damaged), `undefined` again: the session starts as today, and the existing way out
+ * applies. Production releases are out of this ticket's scope and keep today's path.
+ */
+export function stagingReworkFor(
+  findings: PreviousReviewFinding[] | undefined,
+  sentBackBefore: boolean,
+  identity: {project: string; ticket: string},
+  dir: string,
+  now: () => Date,
+): StagingRework | undefined {
+  if (sentBackBefore) return undefined
+  // A person's rejection has a fixed title and the request in the detail: both travel, the reason cuts them.
+  const lines = (findings ?? []).map((finding) => [finding.title, finding.detail].filter(Boolean).join(': '))
+    .filter((line) => line !== '')
+  if (lines.length === 0) return undefined
+  return {
+    findings: lines,
+    markSentBack: () => { markStagingSendBack(identity.project, identity.ticket, lines, dir, now()) },
+    confirmSentBack: () => { confirmStagingSendBack(identity.project, identity.ticket, dir, now()) },
+  }
+}
+
+/**
+ * CYAU-360 — the corrections a staging release was sent back with, added to the writing round that follows: the server
+ * does not send them there. They join the server's own findings of the phase, first, in the same shape and under the
+ * same cap, so the session text and the reviewer's list keep the same numbering.
+ */
+export function withStagingFindings(ticket: TicketDetail, lines: string[] | undefined): TicketDetail {
+  if (!lines || lines.length === 0) return ticket
+  const staged = lines.map((detail) => ({severity: 'major', title: STAGING_FINDING_TITLE, detail}))
+  const findings = [...staged, ...(ticket.previousReviewFindings ?? [])].slice(0, REWORK_FINDINGS_LIMIT)
+    .map((finding, index) => ({...finding, id: index + 1}))
+  return {...ticket, previousReviewFindings: findings, reworkFindings: composeFindingsSection(findings)}
+}
+
+const STAGING_FINDING_TITLE = 'Correzione chiesta al rilascio di prova, che ha rimandato il lavoro alla scrittura'
+
+/**
  * CYAU-236 — the findings of the review that rejected the previous attempt of THIS phase. Written by a model
  * that read an untrusted diff, so they travel as delimited data (same primitive as the in-run retry), with the
  * authoritative order outside the block. Findings of another phase are dropped: they are not this session's work.
  */
 export function composeReworkFindings(raw: unknown, phase: string | undefined): string | undefined {
   const findings = reworkFindingsFor(raw, phase)
-  if (!findings) return undefined
+  return findings ? composeFindingsSection(findings) : undefined
+}
+
+function composeFindingsSection(findings: PreviousReviewFinding[]): string {
   return [
     '# Correzioni richieste dalla rilettura del tentativo precedente',
     'La consegna precedente è stata RESPINTA dalla rilettura: il lavoro NON è già consegnato, anche se la proposta è aperta.',
@@ -1370,6 +1417,8 @@ export function buildTicketPreflight(options: BuildTicketPreflightOptions): Acti
       let ticketImages: TicketImagesSession | undefined
     // CYAU-155: identity of the ticket whose attempt has already been counted; the runner appends the real spend to it.
     let ticketAttempt: {project: string; ticket: string} | undefined
+    // CYAU-360 — this machine already sent the staging release of this work back to the writing phase once.
+    let sentBackBefore = false
     let selection: TicketQueueSelection | undefined
     // CYAU-169: the atomic claim handed over by the dispatch (missing on the two-step path) and the TTL
     // of the claimed phase — the local PhaseProfile, twin of the one the server used to compute the expiry.
@@ -1609,6 +1658,9 @@ export function buildTicketPreflight(options: BuildTicketPreflightOptions): Acti
           ...deferIntent('preflight_blocked'),
         }
       }
+      // CYAU-360 — the corrections of a staging release this machine sent back: before the worktree is prepared, so the
+      // reviewer of this round reads them too, not only the session.
+      if (phase === 'autopilot') ticket = withStagingFindings(ticket, counted.record?.staging_findings)
       // CYAU-94 (clean break) — a host-first queue claim runs ONLY in skill-mode: prompt mode
       // (catalog instruction) is no longer authoritative (the server executes via PhaseProfile). If the skill is not
       // runnable (flag off / bundle missing / phase not mapped / non-claude runtime until CYAU-87 adds
@@ -1890,10 +1942,12 @@ export function buildTicketPreflight(options: BuildTicketPreflightOptions): Acti
           // the "fail → restart" cycle would have stayed invisible to the counter. If the write fails
           // the dispatch is denied: without memory of the attempt the threshold would not exist (fail-closed).
           try {
-            recordTicketAttempt({
-              project: ticket.project, ticket: ticket.code, phase: phase ?? null, now: now(),
+            const recorded = recordTicketAttempt({
+              project: ticket.project, ticket: ticket.code, phase: phase ?? null, budgetFrom, now: now(),
             }, attemptsStore)
             ticketAttempt = {project: ticket.project, ticket: ticket.code}
+            // CYAU-360 — read from the record just written: the mark it kept, after a person's Retry cleared it or not.
+            sentBackBefore = recorded.staging_send_back !== undefined
           } catch {
             return denyDispatch('contatore dei tentativi del ticket non aggiornabile (fail-closed)')
           }
@@ -1937,7 +1991,11 @@ export function buildTicketPreflight(options: BuildTicketPreflightOptions): Acti
       // separate worktree for the phases that write, the project's checkout for those that read. A failure here
       // never stops the work.
       const workspace = ticketRun?.authorizedCwd ?? action.cwd
-      ticketImages = options.ticketImages && result.ticket && workspace
+      // CYAU-360 — corrections asked to the staging release: no session will start, so nothing is prepared for it.
+      const stagingRework = phase === 'closer_staging' && ticketAttempt
+        ? stagingReworkFor(ticket.previousReviewFindings, sentBackBefore, ticketAttempt, attemptsStore, now)
+        : undefined
+      ticketImages = !stagingRework && options.ticketImages && result.ticket && workspace
         ? await options.ticketImages(result.ticket, workspace, context.signal).catch(() => undefined)
         : undefined
       const enrichedAction = composeEnrichedAction(action, result as TicketPreflightResult, queueSkill, profile,
@@ -1954,6 +2012,7 @@ export function buildTicketPreflight(options: BuildTicketPreflightOptions): Acti
         ...(acquired?.outcome === 'acquired' ? {executionLease: acquired.lease} : {}),
         ...(ticketRun ? {ticketRun} : {}),
         ...(workflowDelivery ? {workflowDelivery} : {}),
+        ...(stagingRework ? {stagingRework} : {}),
         // CYAU-155: only the session knows the REAL spend, and it ends after the preflight. The runner hands us
         // its output and here it is added to the ticket (DoD "the cost spent per ticket is visible").
         ...(attemptIdentity ? {

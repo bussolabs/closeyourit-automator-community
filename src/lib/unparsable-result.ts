@@ -155,3 +155,39 @@ export function cycleLimitBlockedResult(input: CycleLimitBlockedInput): Record<s
     security_findings: [],
   }
 }
+
+/**
+ * CYAU-360 — the `blocked` the host delivers in place of a staging release that has corrections to make.
+ *
+ * A review (or a person) can send the staging release back with a finding that needs a new commit. The release
+ * session cannot write one: it merges and tags. Started anyway, it either stopped for a person or released the very
+ * commit the review had refused. The host therefore does not start it, the first time for this work, and delivers
+ * `failure.category: merge_conflict`: the only staging stop the server already turns into a new coding round
+ * (`autopilot_rework`: approval and staging start cleared, so the new head goes back to review before any release).
+ * The server shows it as a conflict with main: the reason says it is a requested correction instead. Work already
+ * merged is stopped for a person by the server, as today. After that one send-back the session starts as today.
+ * The findings are model or person text: redacted and cut like every other reason that leaves the machine.
+ */
+export const STAGING_REWORK_REASON_PREFIX = 'Correzione richiesta dalla rilettura, non un conflitto con main: '
+export const STAGING_REWORK_HUMAN_ACTION = 'Nessuna: il lavoro torna alla scrittura per la correzione, poi di nuovo alla verifica'
+export const STAGING_REWORK_PLAIN_REASON =
+  'Il rilascio di prova non è partito: la rilettura ha chiesto una correzione, e il lavoro torna alla scrittura.'
+
+export interface StagingReworkInput {
+  /** The claimed ticket's code: the contract requires it. */
+  code: string
+  /** The corrections asked for this phase, one line each. */
+  findings: string[]
+}
+
+export function stagingReworkResult(input: StagingReworkInput): Record<string, unknown> {
+  const reason = `${STAGING_REWORK_REASON_PREFIX}${boundedReason(input.findings.join('; '))}`
+  return {
+    code: input.code,
+    state: 'blocked',
+    tag: null,
+    reason,
+    plain_reason: STAGING_REWORK_PLAIN_REASON,
+    failure: {category: 'merge_conflict', summary: reason, retryable: false, human_action: STAGING_REWORK_HUMAN_ACTION},
+  }
+}

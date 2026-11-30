@@ -2,10 +2,14 @@ import {describe, expect, it} from 'vitest'
 import {
   CYCLE_LIMIT_HUMAN_ACTION,
   CYCLE_LIMIT_REASON_PREFIX,
+  STAGING_REWORK_HUMAN_ACTION,
+  STAGING_REWORK_PLAIN_REASON,
+  STAGING_REWORK_REASON_PREFIX,
   UNPARSABLE_REASON_CHARS,
   UNPARSABLE_TECHNICAL_DETAIL_CHARS,
   cycleLimitBlockedResult,
   cycleLimitReason,
+  stagingReworkResult,
   syntheticBlockedResult,
   unparsableReason,
 } from '../src/lib/unparsable-result'
@@ -88,5 +92,30 @@ describe('cycleLimitBlockedResult', () => {
     expect(reason).not.toContain(token.slice(0, 12))
     expect(reason).not.toContain('\u001b')
     expect(reason.length).toBeLessThanOrEqual(CYCLE_LIMIT_REASON_PREFIX.length + UNPARSABLE_REASON_CHARS + 1)
+  })
+})
+
+// CYAU-360 — a staging release with corrections to make: the first time back to the writing phase, through the
+// only staging stop the server already turns into a coding round.
+describe('stagingReworkResult', () => {
+  it('send-back: merge_conflict, not retryable, with a reason that says it is a requested correction', () => {
+    const result = stagingReworkResult({code: 'CYAU-360', findings: ['Manca il test', 'Nome sbagliato']})
+    const reason = `${STAGING_REWORK_REASON_PREFIX}Manca il test; Nome sbagliato`
+    expect(result).toEqual({
+      code: 'CYAU-360', state: 'blocked', tag: null, reason, plain_reason: STAGING_REWORK_PLAIN_REASON,
+      failure: {category: 'merge_conflict', summary: reason, retryable: false, human_action: STAGING_REWORK_HUMAN_ACTION},
+    })
+    expect(reason).toContain('non un conflitto con main')
+  })
+
+  it('redacts and cuts the findings like every other reason', () => {
+    const token = `cyi_ah_${'F'.repeat(24)}`
+    const result = stagingReworkResult({
+      code: 'CYAU-360', findings: [`${'x'.repeat(UNPARSABLE_REASON_CHARS - 12)} \u001b[31m${token}`],
+    })
+    const reason = result.reason as string
+    expect(reason).not.toContain(token.slice(0, 12))
+    expect(reason).not.toContain('\u001b')
+    expect(reason.length).toBeLessThanOrEqual(STAGING_REWORK_REASON_PREFIX.length + UNPARSABLE_REASON_CHARS + 1)
   })
 })
