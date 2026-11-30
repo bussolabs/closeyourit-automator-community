@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.69.13] - 2026-11-30
+
+### Fixed
+
+- **La rilettura non rifiuta più i file che la macchina già ignora.** La rilettura usa lo stesso elenco di file ignorati della cartella di lavoro, scritto una volta sola. Un file nuovo non ignorato continua a fermarla. (CYAU-359)
+
 ## [0.69.12] - 2026-11-29
 
 ### Fixed

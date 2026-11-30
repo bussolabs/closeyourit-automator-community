@@ -31,6 +31,7 @@ import {type ReviewerId, type RuntimeId} from './route'
 import {redactSecrets} from './secret-redaction'
 import {sanitizeMultiline} from './output'
 import {strictObjectContract} from './structured-schema'
+import {MANAGED_IGNORE_PATTERNS} from './workspace'
 import {AutomatorError, ErrorCodes} from '../errors/error-codes'
 
 const MAX_REVIEW_OUTPUT_BYTES = 256 * 1024
@@ -310,6 +311,7 @@ export interface ResolveReviewDiffOptions {
   probe?: typeof runProcessProbe
   rm?: typeof rm
   mkdtemp?: typeof mkdtemp
+  mkdir?: typeof mkdir
   writeFile?: typeof writeFile
 }
 
@@ -467,9 +469,10 @@ export async function resolveReviewDiff(
     }
     // The two folders the status check below leaves out are left out here too: they are never part of the work,
     // and a copy of the tree kept there (a conflict round does it) carries the repository's own .gitignore files.
+    // The folders of the machine's ignore list need no pathspec: a .gitignore under them is filtered just below.
     const untrackedIgnoreFiles = await snapshotGit([
       'ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', '.gitignore', ':(glob)**/.gitignore',
-      ':(exclude).closeyourit/session', ':(exclude).pnpm-store', ':(exclude).closeyourit-images', ':(exclude)vendor/bundle',
+      ':(exclude).closeyourit/session', ':(exclude).pnpm-store',
     ])
     // A .gitignore inside a folder the repository already ignores hides nothing more: Git never reads it while
     // walking the tree. That is what python -m venv, pytest and ruff write in .venv/, .pytest_cache/, .ruff_cache/.
@@ -487,12 +490,10 @@ export async function resolveReviewDiff(
     // which no target repository ignores: it is never part of the work, so it stays out of the check (CYRA-877).
     // CYRA-1197 — the same for .pnpm-store, the package cache pnpm writes in the project when the sandbox cannot
     // write the global one: a cache, never part of the work.
-    // CYAU-298 — the same for .closeyourit-images, the ticket's images the machine downloads for the session: the
-    // review runs before the session's folder is removed, and this temporary gitdir does not read the managed ignore.
-    // CYAU-357 — the same for vendor/bundle: a session cannot write the machine's gem directory, so the missing
-    // gems land there (schema.sh). Installed dependencies, never part of the work.
+    // CYAU-359 — .closeyourit-images (CYAU-298), vendor/bundle (CYAU-357), node_modules and the rest of the machine's
+    // ignore list are not excluded here by hand: the temporary gitdir's info/exclude holds that list.
     const statusArgs = ['status', '--porcelain=v2', '-z', '--untracked-files=normal', '--ignore-submodules=none',
-      '--', '.', ':(exclude).closeyourit/session', ':(exclude).pnpm-store', ':(exclude).closeyourit-images', ':(exclude)vendor/bundle']
+      '--', '.', ':(exclude).closeyourit/session', ':(exclude).pnpm-store']
     const statusBefore = (await snapshotGit(statusArgs)).toString('latin1')
     const statusEntriesBefore = statusBefore.split('\0')
     if (hasDirtyIgnoreEntries(statusEntriesBefore)) {
@@ -708,6 +709,16 @@ async function prepareSnapshotRepository(
     await git(['init', '--bare', '--quiet', gitDir])
     await beforeSnapshotDeadline(
       () => (options.writeFile ?? writeFile)(join(gitDir, 'HEAD'), `${headCommit}\n`, {encoding: 'utf8', mode: 0o600}),
+      deadline,
+      options,
+    )
+    // CYAU-359 — the machine's fixed ignore list, the same the worktree's info/exclude holds (workspace.ts), so
+    // installed dependencies stay out of the checks below exactly as they stay out of the commits. Only that list:
+    // rules someone else added to the worktree's info/exclude are still never read. An init without templates has
+    // no info/ folder: it is created first, and a failure stops the review like any other step here.
+    await beforeSnapshotDeadline(() => (options.mkdir ?? mkdir)(join(gitDir, 'info'), {recursive: true, mode: 0o700}), deadline, options)
+    await beforeSnapshotDeadline(
+      () => (options.writeFile ?? writeFile)(join(gitDir, 'info', 'exclude'), `${MANAGED_IGNORE_PATTERNS.join('\n')}\n`, {encoding: 'utf8', mode: 0o600}),
       deadline,
       options,
     )

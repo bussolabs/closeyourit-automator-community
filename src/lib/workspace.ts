@@ -459,8 +459,9 @@ function ensurePushableRepo(repoPath: string, git: WorkspaceGit): void {
  * already versioned directory with the same name would disappear from `git add -A`. The non-idiomatic bundler layout (gems at the root)
  * and any other abnormal output stay covered by the changeset gate at commit (§Delivery, CYAU-142).
  * `info/exclude` applies to all the worktrees (common gitdir) and never touches the target's tracked `.gitignore`.
+ * CYAU-359 — the review's temporary gitdir writes this same list (and only this one) in its own `info/exclude`.
  */
-const MANAGED_IGNORE_PATTERNS: readonly string[] = [
+export const MANAGED_IGNORE_PATTERNS: readonly string[] = [
   '/.bundle/',
   '/vendor/bundle/',
   '/.yardoc/',

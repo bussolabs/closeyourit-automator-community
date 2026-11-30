@@ -22,6 +22,7 @@ import {
   splitReviewDiff,
   type ReviewCommandFs,
 } from '../src/lib/review-execution'
+import {MANAGED_IGNORE_PATTERNS} from '../src/lib/workspace'
 import {selectReviewer, selectServerReviewer} from '../src/lib/review'
 import {unknownConfirmedIds} from '../src/lib/ticket-cycle'
 import {resetOrgClaudeCredential} from '../src/lib/org-claude-credential'
@@ -1168,6 +1169,106 @@ describe('resolveReviewDiff', () => {
       fs.rmSync(repo, {recursive: true, force: true})
     }
   })
+
+  // CYAU-359 — the 29/11 delivery: a worktree whose only untracked files were installed packages, some shipping
+  // their own .gitignore, was refused as "untracked files". The machine already ignores them in the worktree.
+  it('reaches the review when the only untracked files are installed packages, but not with a real new file', async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-review-packages-'))
+    try {
+      const git = (args: string[]): string => {
+        const result = spawnSync('git', ['-C', repo, ...args], {encoding: 'utf8'})
+        if (result.status !== 0) throw new Error(result.stderr)
+        return result.stdout.trim()
+      }
+      git(['init', '-q', '-b', 'main'])
+      fs.writeFileSync(path.join(repo, 'tracked.ts'), 'base\n')
+      git(['add', 'tracked.ts'])
+      git(['-c', 'user.name=Test', '-c', 'user.email=t@example.test', 'commit', '-qm', 'base'])
+      const base = git(['rev-parse', 'HEAD'])
+      fs.writeFileSync(path.join(repo, 'tracked.ts'), 'changed\n')
+      git(['add', 'tracked.ts'])
+      git(['-c', 'user.name=Test', '-c', 'user.email=t@example.test', 'commit', '-qm', 'work'])
+      fs.mkdirSync(path.join(repo, 'node_modules', 'left-pad'), {recursive: true})
+      fs.writeFileSync(path.join(repo, 'node_modules', 'left-pad', 'index.js'), 'module.exports = pad\n')
+      fs.writeFileSync(path.join(repo, 'node_modules', 'left-pad', '.gitignore'), '*.log\n')
+      fs.mkdirSync(path.join(repo, 'web', 'node_modules', 'leftpad'), {recursive: true})
+      fs.writeFileSync(path.join(repo, 'web', 'node_modules', 'leftpad', 'package.json'), '{}\n')
+      fs.mkdirSync(path.join(repo, 'vendor', 'bundle', 'ruby', '3.3.0', 'gems', 'rake-13.0.0'), {recursive: true})
+      fs.writeFileSync(path.join(repo, 'vendor', 'bundle', 'ruby', '3.3.0', 'gems', 'rake-13.0.0', '.gitignore'), 'pkg/\n')
+      fs.writeFileSync(path.join(repo, 'vendor', 'bundle', 'ruby', '3.3.0', 'gems', 'rake-13.0.0', 'rake.rb'), 'gem\n')
+      fs.mkdirSync(path.join(repo, '.closeyourit-images', 'CYAU-359.1.abc'), {recursive: true})
+      fs.writeFileSync(path.join(repo, '.closeyourit-images', 'CYAU-359.1.abc', 'image.png'), 'png\n')
+
+      const resolved = await resolveReviewDiff(base, repo)
+      expect(resolved.diff).toContain('+changed')
+      expect(resolved.diff).not.toContain('node_modules')
+      expect(resolved.diff).not.toContain('vendor/bundle')
+      expect(resolved.diff).not.toContain('image.png')
+
+      fs.writeFileSync(path.join(repo, 'new.ts'), 'must not vanish\n')
+      await expect(resolveReviewDiff(base, repo)).rejects.toThrow(/non tracciati/)
+    } finally {
+      fs.rmSync(repo, {recursive: true, force: true})
+    }
+  }, 30_000)
+
+  it('ignores in the review every name of the machine ignore list, one by one', async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-review-managed-list-'))
+    try {
+      const git = (args: string[]): string => {
+        const result = spawnSync('git', ['-C', repo, ...args], {encoding: 'utf8'})
+        if (result.status !== 0) throw new Error(result.stderr)
+        return result.stdout.trim()
+      }
+      git(['init', '-q', '-b', 'main'])
+      fs.writeFileSync(path.join(repo, 'tracked.ts'), 'base\n')
+      git(['add', 'tracked.ts'])
+      git(['-c', 'user.name=Test', '-c', 'user.email=t@example.test', 'commit', '-qm', 'base'])
+      const base = git(['rev-parse', 'HEAD'])
+      // Real work on the branch: without it the review stops on an empty diff, whatever the ignore list does.
+      fs.writeFileSync(path.join(repo, 'tracked.ts'), 'changed\n')
+      git(['add', 'tracked.ts'])
+      git(['-c', 'user.name=Test', '-c', 'user.email=t@example.test', 'commit', '-qm', 'work'])
+      expect(MANAGED_IGNORE_PATTERNS.length).toBeGreaterThan(0)
+      for (const pattern of MANAGED_IGNORE_PATTERNS) {
+        // A concrete path each pattern matches: a file inside the folder, or a file named after the glob.
+        const name = pattern.replace(/^\//, '').replace('*', 'sample')
+        const file = name.endsWith('/') ? `${name}inside.txt` : name
+        fs.mkdirSync(path.dirname(path.join(repo, file)), {recursive: true})
+        fs.writeFileSync(path.join(repo, file), 'installed\n')
+        const resolved = await resolveReviewDiff(base, repo)
+        expect(resolved.diff, pattern).toContain('+changed')
+        expect(resolved.diff, pattern).not.toContain('installed')
+        fs.rmSync(path.join(repo, name.endsWith('/') ? name : file), {recursive: true, force: true})
+      }
+    } finally {
+      fs.rmSync(repo, {recursive: true, force: true})
+    }
+  }, 60_000)
+
+  it('stops the review when the machine ignore list cannot be written in the temporary gitdir', async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-review-exclude-write-'))
+    try {
+      const git = (args: string[]): string => {
+        const result = spawnSync('git', ['-C', repo, ...args], {encoding: 'utf8'})
+        if (result.status !== 0) throw new Error(result.stderr)
+        return result.stdout.trim()
+      }
+      git(['init', '-q', '-b', 'main'])
+      fs.writeFileSync(path.join(repo, 'tracked.ts'), 'base\n')
+      git(['add', 'tracked.ts'])
+      git(['-c', 'user.name=Test', '-c', 'user.email=t@example.test', 'commit', '-qm', 'base'])
+      const base = git(['rev-parse', 'HEAD'])
+      fs.writeFileSync(path.join(repo, 'tracked.ts'), 'changed\n')
+      git(['add', 'tracked.ts'])
+      git(['-c', 'user.name=Test', '-c', 'user.email=t@example.test', 'commit', '-qm', 'work'])
+      await expect(resolveReviewDiff(base, repo, {
+        mkdir: async () => { throw new Error('filesystem read-only') },
+      })).rejects.toMatchObject({status: 'failed'})
+    } finally {
+      fs.rmSync(repo, {recursive: true, force: true})
+    }
+  }, 30_000)
 
   it('excludes by policy the ignored untracked artifacts from the tracked Git snapshot', async () => {
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-review-ignored-'))
