@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.69.16] - 2026-12-01
+
+### Fixed
+
+- **Un lavoro già pubblicato in un numero stabile si chiude invece di fermarsi al rilascio di prova.** Quando il rilascio di prova risponde con un numero stabile già pubblicato, diverso da quello assegnato, la macchina lo consegna come «già in produzione», con il commit di quel numero. Se la sua copia non ha il numero, il risultato parte com'è, come prima. (CYAU-361)
+
+## [0.69.15] - 2026-11-30
+
+### Fixed
+
+- **Una risposta finale quasi giusta non butta via il lavoro.** Se la risposta dell'agente non si legge, la macchina gli chiede una volta, nella stessa conversazione e in al massimo 5 minuti, di riscrivere solo quella. Se la presa sul ticket si perde, si ferma e non consegna niente; se la riscrittura non va, si consegna il blocco di sempre. (CYAU-307)
+
 ## [0.69.14] - 2026-11-30
 
 ### Fixed

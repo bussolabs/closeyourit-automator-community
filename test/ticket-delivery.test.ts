@@ -13,6 +13,7 @@ import {
   changedFilesSinceBase,
   conflictsWithBase,
   observedHeadSha,
+  observedTagCommit,
   runTicketDelivery,
   trustedPrBase,
   type TicketDeliveryInput,
@@ -399,6 +400,34 @@ describe('observedHeadSha', () => {
     expect(observedHeadSha('/qualsiasi', () => ({status: 128, stdout: 'a'.repeat(40), stderr: 'fatal'})))
       .toBeUndefined()
     expect(observedHeadSha('/qualsiasi', () => { throw new Error('git assente') })).toBeUndefined()
+  })
+})
+
+// CYAU-361 — the commit a stable tag points to, read in the local copy: the one the server compares on GitHub.
+describe('observedTagCommit', () => {
+  it('reads the commit of a tag, annotated or not, and nothing for a tag the copy does not have', () => {
+    const worktree = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-tag-'))
+    dirs.push(worktree)
+    spawnSync('git', ['init', '-q', worktree])
+    fs.writeFileSync(path.join(worktree, 'a.md'), 'a\n')
+    spawnSync('git', ['-C', worktree, 'add', '-A'])
+    spawnSync('git', ['-C', worktree, '-c', 'user.email=p@p', '-c', 'user.name=P', 'commit', '-q', '-m', 'a'])
+    spawnSync('git', ['-C', worktree, '-c', 'user.email=p@p', '-c', 'user.name=P', 'tag', '-a', '-m', 'v1.3.0', 'v1.3.0'])
+    spawnSync('git', ['-C', worktree, 'tag', 'v1.2.0'])
+    const atteso = spawnSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).stdout.trim()
+
+    expect(observedTagCommit(worktree, 'v1.3.0')).toBe(atteso)
+    expect(observedTagCommit(worktree, 'v1.2.0')).toBe(atteso)
+    expect(observedTagCommit(worktree, 'v9.9.9')).toBeUndefined()
+  })
+
+  it('reads only a stable number, and answers nothing when git fails or does not start', () => {
+    const run = vi.fn(() => ({status: 0, stdout: `${'a'.repeat(40)}\n`, stderr: ''}))
+    for (const tag of ['v1.3.0-beta.1', 'HEAD', 'v1.3.0^{tree}', '--all']) expect(observedTagCommit('/qualsiasi', tag, run)).toBeUndefined()
+    expect(run).not.toHaveBeenCalled()
+    expect(observedTagCommit('/qualsiasi', 'v1.3.0', () => ({status: 1, stdout: '', stderr: ''}))).toBeUndefined()
+    expect(observedTagCommit('/qualsiasi', 'v1.3.0', () => ({status: 0, stdout: '3f2a91c\n', stderr: ''}))).toBeUndefined()
+    expect(observedTagCommit('/qualsiasi', 'v1.3.0', () => { throw new Error('git assente') })).toBeUndefined()
   })
 })
 

@@ -298,6 +298,27 @@ export function observedHeadSha(
 }
 
 /**
+ * CYAU-361 — the commit a stable tag points to in the managed working copy: a local read, no network, with the same
+ * runner and prudence as `observedHeadSha`. `undefined` when the copy does not have the tag or git cannot say; no
+ * other commit stands in for it.
+ */
+export function observedTagCommit(
+  cwd: string,
+  tag: string,
+  run: TicketDeliveryCommandRunner = defaultGitRun,
+): string | undefined {
+  if (!/^v\d+\.\d+\.\d+$/u.test(tag)) return undefined
+  try {
+    const result = run(['rev-parse', '--verify', '--quiet', `refs/tags/${tag}^{commit}`], cwd)
+    if (result.status !== 0) return undefined
+    const sha = result.stdout.trim()
+    return /^[0-9a-f]{40}$/u.test(sha) ? sha : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * CYRA-1197 — whether the working copy's HEAD conflicts with `base`, measured with `git merge-tree` (no checkout,
  * no index change). Only a clear conflict (exit 1) answers true: an error or a missing ref answers false, so a
  * conflict is never invented.

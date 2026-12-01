@@ -653,12 +653,102 @@ describe('stable number at the staging step (CYAU-342)', () => {
 
   it('says which number it expected when it refuses', () => {
     const outcome = parseWorkflowResultDetailed(release('v1.4.1'), 'closer_staging', undefined, 'v1.4.0')
-    expect(outcome.issues).toContain('tag: tag vX.Y.Z-beta.N o il numero assegnato v1.4.0 richiesto per staging-released')
+    expect(outcome.issues.join('\n')).toContain('tag: tag vX.Y.Z-beta.N o il numero assegnato v1.4.0 richiesto per staging-released')
   })
 
   it('leaves the production step as it was', () => {
     const production = JSON.stringify({code: 'CYAU-1', state: 'production-released', tag: 'v1.4.0-beta.1', awaiting_human_approval: true, commit: SHA})
     expect(parseWorkflowResult(production, 'closer_production', 'v1.4.0-beta.1')).toBeNull()
+  })
+})
+
+// CYAU-361 — the release script declares `staging-released` with the stable number the work already shipped in. The
+// machine turns it into `already-in-production`, with the commit the tag points to in its own copy: the server checks
+// that commit on GitHub before closing the ticket.
+describe('work already in a stable number at the staging step (CYAU-361)', () => {
+  const ENTRY = '3f2a91c0d4e6b8079a1c5f3d2e7b4a6c8d0f1e29'
+  const TAGGED = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+  const release = (tag: unknown, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({code: 'CYAU-1', state: 'staging-released', tag, commit: ENTRY, ...extra})
+  const tags = (known: Record<string, string>) => {
+    const asked: string[] = []
+    return {asked, measured: {tagCommit: (tag: string) => { asked.push(tag); return known[tag] }}}
+  }
+
+  it('AC-1: a stable number already published becomes already-in-production with the commit of the tag', () => {
+    const {asked, measured} = tags({'v1.3.0': TAGGED})
+    const outcome = parseWorkflowResultDetailed(release('v1.3.0'), 'closer_staging', measured, 'v1.4.0-beta.1')
+    expect(outcome.issues).toEqual([])
+    expect(outcome.value).toMatchObject({code: 'CYAU-1', state: 'already-in-production', tag: 'v1.3.0', commit: TAGGED})
+    expect(asked).toEqual(['v1.3.0'])
+    // Without an assigned number (a server not yet updated) the published number is the same case.
+    expect(parseWorkflowResultDetailed(release('v1.3.0', {contract_version: 3}), 'closer_staging', measured).value)
+      .toMatchObject({state: 'already-in-production', commit: TAGGED, contract_version: 3})
+  })
+
+  it('AC-2: a beta number stays staging-released, as today, and no tag is read', () => {
+    const {asked, measured} = tags({'v1.4.0-beta.1': TAGGED})
+    const value = parseWorkflowResultDetailed(release('v1.4.0-beta.1'), 'closer_staging', measured, 'v1.4.0-beta.1').value
+    expect(value).toMatchObject({state: 'staging-released', tag: 'v1.4.0-beta.1', commit: ENTRY})
+    expect(asked).toEqual([])
+  })
+
+  it('the stable number the server assigned stays staging-released (CYAU-342)', () => {
+    const {asked, measured} = tags({'v1.4.0': TAGGED})
+    const value = parseWorkflowResultDetailed(release('v1.4.0'), 'closer_staging', measured, 'v1.4.0').value
+    expect(value).toMatchObject({state: 'staging-released', tag: 'v1.4.0', commit: ENTRY})
+    expect(asked).toEqual([])
+  })
+
+  it('AC-3: without the tag in the local copy the result is left untouched, and read exactly as before', () => {
+    const unreadables: Record<string, string>[] = [{}, {'v1.3.0': 'not-a-sha'}]
+    for (const unreadable of unreadables) {
+      const {measured} = tags(unreadable)
+      const outcome = parseWorkflowResultDetailed(release('v1.3.0'), 'closer_staging', measured, 'v1.4.0-beta.1')
+      expect(outcome).toEqual(parseWorkflowResultDetailed(release('v1.3.0'), 'closer_staging', undefined, 'v1.4.0-beta.1'))
+    }
+    const throwing = {tagCommit: () => { throw new Error('git not there') }}
+    expect(parseWorkflowResultDetailed(release('v1.3.0'), 'closer_staging', throwing, 'v1.4.0-beta.1'))
+      .toEqual(parseWorkflowResultDetailed(release('v1.3.0'), 'closer_staging', undefined, 'v1.4.0-beta.1'))
+  })
+
+  it('a block stays a block: nothing to turn, no tag read', () => {
+    const {asked, measured} = tags({'v1.3.0': TAGGED})
+    const blocked = JSON.stringify({code: 'CYAU-1', state: 'blocked', tag: 'v1.3.0', reason: 'already published in v1.3.0'})
+    expect(parseWorkflowResultDetailed(blocked, 'closer_staging', measured, 'v1.4.0-beta.1').value)
+      .toMatchObject({state: 'blocked', reason: 'already published in v1.3.0'})
+    expect(asked).toEqual([])
+  })
+
+  it('an already-in-production written by the agent is accepted, and takes the measured commit of the tag', () => {
+    const declared = JSON.stringify({code: 'CYAU-1', state: 'already-in-production', tag: 'v1.3.0', commit: ENTRY})
+    expect(parseWorkflowResult(declared, 'closer_staging')).toMatchObject({state: 'already-in-production', commit: ENTRY})
+    expect(parseWorkflowResultDetailed(declared, 'closer_staging', tags({'v1.3.0': TAGGED}).measured).value)
+      .toMatchObject({state: 'already-in-production', commit: TAGGED})
+  })
+
+  it('already-in-production requires a stable tag and a full commit, as the server does', () => {
+    for (const tag of ['v1.3.0-beta.1', '1.3.0', null]) {
+      expect(parseWorkflowResult(JSON.stringify({code: 'CYAU-1', state: 'already-in-production', tag, commit: ENTRY}), 'closer_staging'), String(tag))
+        .toBeNull()
+    }
+    for (const commit of [undefined, '3f2a91c0']) {
+      expect(parseWorkflowResult(JSON.stringify({code: 'CYAU-1', state: 'already-in-production', tag: 'v1.3.0', commit}), 'closer_staging'), String(commit))
+        .toBeNull()
+    }
+  })
+
+  it('only the staging step knows the outcome', () => {
+    const declared = JSON.stringify({code: 'CYAU-1', state: 'already-in-production', tag: 'v1.3.0', commit: ENTRY, awaiting_human_approval: true})
+    expect(parseWorkflowResult(declared, 'closer_production')).toBeNull()
+  })
+
+  it('the correction request names already-in-production next to the refused number, within the line cap', () => {
+    const outcome = parseWorkflowResultDetailed(release('v1.3.0'), 'closer_staging', undefined, 'v1.4.0-beta.1')
+    const issue = outcome.issues.find((line) => line.startsWith('tag:'))
+    expect(issue).toContain('already-in-production')
+    expect(issue!.length).toBeLessThanOrEqual(RESULT_CORRECTION_ISSUE_CHARS)
+    expect(buildResultCorrectionPrompt(outcome.issues)).toContain('lo stato è already-in-production con quel tag e il commit del tag')
   })
 })
 

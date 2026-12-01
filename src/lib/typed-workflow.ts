@@ -375,23 +375,39 @@ const Autopilot = z
 // the server assigned to this release (`assignedTag`, from the lease, never from the result): the server knows
 // which projects have staging and hands them a beta, so a stable tag there is still refused. Without an assigned
 // stable number — every project with staging, or a server not yet updated — the rule is the old one.
+//
+// CYAU-361 — the third outcome, `already-in-production`: the approved work already shipped inside a stable tag. The
+// server owns its shape (stable tag, 40-character commit of that tag) and checks on GitHub that the tag contains the
+// approved commit before closing anything; the vendored contract does not carry it yet, so it is mirrored only here.
+export const ALREADY_IN_PRODUCTION = 'already-in-production'
 function closerStaging(assignedTag?: string) {
   const stable = assignedTag !== undefined && PRODUCTION_TAG.test(assignedTag) ? assignedTag : undefined
   return z
     .object({
       code: NonEmpty,
-      state: z.enum(['staging-released', 'blocked']),
+      state: z.enum(['staging-released', ALREADY_IN_PRODUCTION, 'blocked']),
       tag: z.string().nullable().optional(),
       commit: z.string().optional(),
       reason: z.string().optional(),
     })
     .passthrough()
     .superRefine((value, ctx) => {
+      // CYAU-361 — the message also names the outcome of a work already published, so that a correction does not
+      // fall back to `blocked`.
       if (value.state === 'staging-released' &&
           (typeof value.tag !== 'string' || !(STAGING_TAG.test(value.tag) || value.tag === stable))) {
-        fail(ctx, ['tag'], stable
+        fail(ctx, ['tag'], `${stable
           ? `tag vX.Y.Z-beta.N o il numero assegnato ${stable} richiesto per staging-released`
-          : 'tag vX.Y.Z-beta.N richiesto per staging-released')
+          : 'tag vX.Y.Z-beta.N richiesto per staging-released'}; se il lavoro è già dentro un numero stabile ` +
+          `vX.Y.Z pubblicato, lo stato è ${ALREADY_IN_PRODUCTION} con quel tag e il commit del tag`)
+      }
+      if (value.state === ALREADY_IN_PRODUCTION) {
+        if (typeof value.tag !== 'string' || !PRODUCTION_TAG.test(value.tag)) {
+          fail(ctx, ['tag'], `tag vX.Y.Z richiesto per ${ALREADY_IN_PRODUCTION}`)
+        }
+        if (typeof value.commit !== 'string' || !COMMIT_SHA.test(value.commit)) {
+          fail(ctx, ['commit'], `commit (40 esadecimali minuscoli) del tag richiesto per ${ALREADY_IN_PRODUCTION}`)
+        }
       }
       // Only on the released branch: a closer that STOPS has produced no commit, and requiring it
       // there would lose the reason for the block — it already happened once (CYRA-296).
@@ -669,6 +685,8 @@ function formatIssue(issue: z.ZodIssue, input: unknown): string {
 export interface MeasuredDelivery {
   headSha?: string
   changedFiles?: string[]
+  /** CYAU-361 — the commit a tag points to in the local copy; `undefined` when the copy does not have it. */
+  tagCommit?: (tag: string) => string | undefined
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -702,6 +720,31 @@ function withMeasuredFacts(object: Record<string, unknown>, measured?: MeasuredD
 }
 
 /**
+ * CYAU-361 — the release script declares `staging-released` with the stable number the work already shipped in. A
+ * stable number that is not the one the server assigned (CYAU-342) is that case: the result becomes
+ * `already-in-production`, with the commit the tag points to in the local copy, which is the one the server compares
+ * on GitHub. An `already-in-production` the agent wrote itself takes the same measured commit. When the copy does not
+ * have the tag nothing changes and the result goes on exactly as before; a beta, the assigned number and a block are
+ * never touched, and no new block is added here.
+ */
+function withAlreadyInProduction(object: Record<string, unknown>, phase: ExecutionPhase, measured?: MeasuredDelivery,
+                                 assignedTag?: string): Record<string, unknown> {
+  if (phase !== 'closer_staging' || !measured?.tagCommit) return object
+  const tag = object.tag
+  if (typeof tag !== 'string' || !PRODUCTION_TAG.test(tag)) return object
+  const published = object.state === ALREADY_IN_PRODUCTION || (object.state === 'staging-released' && tag !== assignedTag)
+  if (!published) return object
+  let commit: string | undefined
+  try {
+    commit = measured.tagCommit(tag)
+  } catch {
+    commit = undefined
+  }
+  if (commit === undefined || !COMMIT_SHA.test(commit)) return object
+  return {...object, state: ALREADY_IN_PRODUCTION, commit}
+}
+
+/**
  * `assignedTag` is the version number the server put on the lease (CYAU-342): trusted, unlike anything the result
  * says about itself. Only the staging closer reads it.
  */
@@ -714,7 +757,9 @@ export function parseWorkflowResultDetailed(stdout: string, phase: ExecutionPhas
     // Only objects: a scalar or an array is never a result, and as the "closest candidate" with a
     // single issue ("expected object") it would hide the real object, the one explaining what is wrong.
     if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) continue
-    const object = withMeasuredFacts(withKnownWorkReportKeys(withReasonFromSummary(withContractVersion(candidate as Record<string, unknown>))), measured)
+    const object = withAlreadyInProduction(
+      withMeasuredFacts(withKnownWorkReportKeys(withReasonFromSummary(withContractVersion(candidate as Record<string, unknown>))), measured),
+      phase, measured, assignedTag)
     const schema = schemaFor(object, phase, assignedTag)
     let issues: string[]
     if (schema) {
@@ -949,6 +994,10 @@ function reviewCriteria(phase: ExecutionPhase, state?: unknown, gate?: unknown, 
         'Su un sito senza ambiente di prova il passo di prova pubblica il numero stabile vX.Y.Z assegnato dal ' +
           'sistema, e il controllo locale lo ha già confrontato con quello: un numero stabile in questa fase è ' +
           'normale e non è un rilievo.',
+        // CYAU-361 — the work already shipped: the server checks on GitHub that the tag contains the approved commit.
+        `Lo stato ${ALREADY_IN_PRODUCTION} dice che il lavoro era già dentro un numero stabile vX.Y.Z pubblicato: ` +
+          'il commit è quello del tag, letto dalla macchina, e il server verifica su GitHub che il tag contenga ' +
+          'il lavoro approvato prima di chiudere. Un numero stabile qui non è un rilievo.',
       )
     }
     return criteria

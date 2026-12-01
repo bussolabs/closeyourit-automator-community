@@ -8,11 +8,11 @@ import {afterAll, describe, expect, it, vi} from 'vitest'
 import {runOnce, type StagingRework} from '../src/lib/runner'
 import {stagingReworkFor} from '../src/lib/ticket-preflight'
 import {type RunContext, type RunResult} from '../src/lib/executor'
-import {type ConversationStore, conversationFingerprint, recordConversation} from '../src/lib/agent-conversation'
+import {type ConversationStore, conversationFingerprint, readConversationEntry, recordConversation} from '../src/lib/agent-conversation'
 import {type AgentRuntime} from '../src/lib/runtime'
 import {type AttemptDelivery, type AttemptDeliveryResult} from '../src/lib/client'
 import {emptyState, saveState, updateAction} from '../src/lib/state'
-import {PlaybookSchema} from '../src/lib/schema'
+import {type Action, PlaybookSchema} from '../src/lib/schema'
 import {type ExecutionPhase} from '../src/lib/phase-profile'
 import {agentRuntimeReadiness} from '../src/lib/runtime-probe'
 import {evaluateTicketAttempts, readTicketAttempts, recordTicketAttempt} from '../src/lib/ticket-attempts'
@@ -1568,6 +1568,60 @@ describe('runOnce — phase result delivery (CYAU-105)', () => {
     fs.rmSync(worktree, {recursive: true, force: true})
   })
 
+  // CYAU-361 — the staging step on a work already published: the release script declares `staging-released` with the
+  // stable number, and the host turns it into `already-in-production` with the commit the tag points to in its copy.
+  describe('staging step on a work already in a stable number (CYAU-361)', () => {
+    const ENTRY = '3f2a91c0d4e6b8079a1c5f3d2e7b4a6c8d0f1e29'
+    const copyWith = (tag?: string): {worktree: string; tagged: string} => {
+      const worktree = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-staging-'))
+      spawnSync('git', ['init', '-q', worktree])
+      fs.writeFileSync(path.join(worktree, 'lavoro.md'), 'il lavoro\n')
+      spawnSync('git', ['-C', worktree, 'add', '-A'])
+      spawnSync('git', ['-C', worktree, '-c', 'user.email=p@p', '-c', 'user.name=P', 'commit', '-q', '-m', 'lavoro'])
+      if (tag) spawnSync('git', ['-C', worktree, '-c', 'user.email=p@p', '-c', 'user.name=P', 'tag', '-a', '-m', tag, tag])
+      const tagged = spawnSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).stdout.trim()
+      return {worktree, tagged}
+    }
+    const released = (tag: string) => JSON.stringify({code: 'CYAU-361', state: 'staging-released', tag, commit: ENTRY})
+
+    it('AC-1: the stable number found in the copy leaves as already-in-production with the commit of the tag', async () => {
+      const {worktree, tagged} = copyWith('v1.3.0')
+      const deliver = vi.fn(async (): Promise<AttemptDeliveryResult> => ({outcome: 'ok', status: 200}))
+      await dispatch({stdout: released('v1.3.0'), executionPhase: 'closer_staging', ticketCode: 'CYAU-361', deliver, authorizedCwd: worktree})
+      // An annotated tag is read down to its commit: the server compares the commit, never the tag object.
+      expect(deliver.mock.calls[0][0].result).toMatchObject({code: 'CYAU-361', state: 'already-in-production', tag: 'v1.3.0', commit: tagged})
+      fs.rmSync(worktree, {recursive: true, force: true})
+    })
+
+    it('AC-2: a beta number leaves as staging-released, as today', async () => {
+      const {worktree} = copyWith('v1.4.0-beta.1')
+      const deliver = vi.fn(async (): Promise<AttemptDeliveryResult> => ({outcome: 'ok', status: 200}))
+      await dispatch({stdout: released('v1.4.0-beta.1'), executionPhase: 'closer_staging', ticketCode: 'CYAU-361', deliver, authorizedCwd: worktree})
+      expect(deliver.mock.calls[0][0].result).toEqual({code: 'CYAU-361', state: 'staging-released', tag: 'v1.4.0-beta.1', commit: ENTRY})
+      fs.rmSync(worktree, {recursive: true, force: true})
+    })
+
+    it('AC-3: without the number in the copy the result is not changed: it takes the same path as without a copy', async () => {
+      const {worktree} = copyWith()
+      const withCopy = vi.fn(async (): Promise<AttemptDeliveryResult> => ({outcome: 'ok', status: 200}))
+      const withoutCopy = vi.fn(async (): Promise<AttemptDeliveryResult> => ({outcome: 'ok', status: 200}))
+      await dispatch({stdout: released('v1.3.0'), executionPhase: 'closer_staging', ticketCode: 'CYAU-361', deliver: withCopy, authorizedCwd: worktree})
+      await dispatch({stdout: released('v1.3.0'), executionPhase: 'closer_staging', ticketCode: 'CYAU-361', deliver: withoutCopy})
+      expect(withCopy.mock.calls[0][0].result).toEqual(withoutCopy.mock.calls[0][0].result)
+      expect(withCopy.mock.calls[0][0].result).not.toMatchObject({state: 'already-in-production'})
+      fs.rmSync(worktree, {recursive: true, force: true})
+    })
+
+    it('a block declared by the session leaves as a block, even with the number in the copy', async () => {
+      const {worktree} = copyWith('v1.3.0')
+      const deliver = vi.fn(async (): Promise<AttemptDeliveryResult> => ({outcome: 'ok', status: 200}))
+      const blocked = {code: 'CYAU-361', state: 'blocked', tag: 'v1.3.0', reason: 'already published in v1.3.0'}
+      await dispatch({stdout: JSON.stringify(blocked), executionPhase: 'closer_staging', ticketCode: 'CYAU-361', deliver, authorizedCwd: worktree})
+      expect(deliver.mock.calls[0][0].result).toEqual(blocked)
+      fs.rmSync(worktree, {recursive: true, force: true})
+    })
+  })
+
   // The read-only phases have no working copy: the field is absent, instead of carrying the
   // sha of the folder the daemon runs from — which has nothing to do with the work.
   it('without a ticket working copy the sha is not invented', async () => {
@@ -1747,7 +1801,7 @@ describe('runOnce — one correction of an unreadable result (CYAU-353)', () => 
   const git = (cwd: string, ...args: string[]) =>
     spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], {cwd})
 
-  type Step = {result?: unknown; cost?: number; status?: RunResult['status']; errorCode?: string; during?: (cwd: string) => void}
+  type Step = {result?: unknown; cost?: number; status?: RunResult['status']; errorCode?: string; during?: (cwd: string) => void; waitForAbort?: boolean}
 
   async function correction(opts: {
     steps: Step[]
@@ -1755,6 +1809,8 @@ describe('runOnce — one correction of an unreadable result (CYAU-353)', () => 
     withoutRegistry?: boolean
     seed?: boolean
     attemptsDir?: string
+    loseLeaseDuringCorrection?: boolean
+    correctionStarted?: () => void
   }) {
     const s = scenario()
     const cwd = fs.mkdtempSync(path.join(dir, 'work-'))
@@ -1775,19 +1831,25 @@ describe('runOnce — one correction of an unreadable result (CYAU-353)', () => 
     }
     const steps = [...opts.steps]
     const seen: RunContext[] = []
+    const actions: Action[] = []
+    const cancelled = vi.fn()
     const implementer: AgentRuntime = {
       id: 'fake-claude', healthCheck: async () => ({available: true}),
       execute: (_name, _action, ctx) => {
         seen.push(ctx)
+        actions.push(_action)
         const step = steps.shift() ?? {}
         step.during?.(cwd)
         return {
-          result: Promise.resolve<RunResult>({
+          result: (step.waitForAbort ? new Promise<void>((resolve) => {
+            ctx.signal?.addEventListener('abort', () => resolve(), {once: true})
+            opts.correctionStarted?.()
+          }) : Promise.resolve()).then((): RunResult => ({
             status: step.status ?? 'success', exitCode: step.status && step.status !== 'success' ? 1 : 0,
             errorCode: step.errorCode ?? null, durationMs: 1, logPath: s.logPath,
             stdout: step.result === undefined ? '' : out(step.result, step.cost ?? 0), stdoutTruncated: false,
-          }),
-          cancel: () => undefined,
+          })),
+          cancel: cancelled,
         }
       },
     }
@@ -1806,7 +1868,11 @@ describe('runOnce — one correction of an unreadable result (CYAU-353)', () => 
         if (opts.attemptsDir) recordTicketAttempt({project: 'CYAU', ticket: 'CYAU-353', phase: 'autopilot', now}, opts.attemptsDir)
         return {
           outcome: 'admit', state: 'ready', reason: 'ok', audit: [],
-          executionLease: {renewEveryMs: 60_000, renew: async () => true, release: async () => undefined},
+          executionLease: {
+            renewEveryMs: 60_000,
+            renew: async () => !(opts.loseLeaseDuringCorrection && seen.length === 2),
+            release: async () => undefined,
+          },
           ticketRun: {
             runId: 'run-1', authorizedCwd: cwd, branch: 'ticket/CYAU-353', beforeRuntime,
             afterRuntime: async () => ({outcome: 'complete' as const, runStatus: 'success' as const, errorCode: null}),
@@ -1817,7 +1883,7 @@ describe('runOnce — one correction of an unreadable result (CYAU-353)', () => 
       },
     })
     return {
-      result, seen, deliver, beforeRuntime, cwd, claims,
+      result, seen, actions, cancelled, store, deliver, beforeRuntime, cwd, claims,
       action: result.executed[0],
       log: fs.readFileSync(s.logPath, 'utf8'),
       payload: () => deliver.mock.calls[0]![0],
@@ -1840,6 +1906,9 @@ describe('runOnce — one correction of an unreadable result (CYAU-353)', () => 
     expect(run.log).toContain('# result_correction: requested, resuming the same conversation')
     expect(run.log).toMatch(/# result_correction_issues: failure: .*chiave_inventata/u)
     expect(run.log).toContain('# result_correction: delivered, the same conversation rewrote its result')
+    expect(run.actions[1].timeout).toBe(300)
+    expect(run.log).toContain('# result_rewrite: ok')
+    expect(run.log).toContain('# result_unread_fields:')
   })
 
   it('a second unreadable result keeps today\'s block, with both lists of errors in the log (AC-2)', async () => {
@@ -1897,6 +1966,45 @@ describe('runOnce — one correction of an unreadable result (CYAU-353)', () => 
     expect(run.payload().result).toMatchObject({failure: {category: 'unknown'}})
     expect(run.payload().cost_usd).toBeCloseTo(0.5)
     expect(run.log).toContain('# result_correction: discarded, correction session ended with timeout (C504-EXEC-003)')
+    expect(run.actions[1].timeout).toBe(300)
+    expect(run.log).toContain('# result_rewrite: failed')
+  })
+
+  it('an empty correction delivers the original block and records an empty rewrite', async () => {
+    const run = await correction({steps: [{result: WITH_EXTRA_KEY}, {}]})
+    expect(run.seen).toHaveLength(2)
+    expect(run.deliver).toHaveBeenCalledTimes(1)
+    expect(run.payload().result).toMatchObject({failure: {category: 'unknown'}})
+    expect(run.log).toContain('# result_rewrite: empty')
+  })
+
+  it('a readable result starts no correction', async () => {
+    const run = await correction({steps: [{result: BLOCKED}]})
+    expect(run.seen).toHaveLength(1)
+    expect(run.deliver).toHaveBeenCalledTimes(1)
+    expect(run.log).not.toContain('# result_rewrite:')
+  })
+
+  it('lease loss aborts the correction, delivers nothing and retains the conversation', async () => {
+    vi.useFakeTimers()
+    try {
+      let correctionStarted!: () => void
+      const started = new Promise<void>((resolve) => { correctionStarted = resolve })
+      const pending = correction({loseLeaseDuringCorrection: true, correctionStarted, steps: [
+        {result: WITH_EXTRA_KEY}, {waitForAbort: true, status: 'failure'},
+      ]})
+      await started
+      await vi.advanceTimersByTimeAsync(60_000)
+      const run = await pending
+      expect(run.seen).toHaveLength(2)
+      expect(run.seen[1].signal?.aborted).toBe(true)
+      expect(run.cancelled).toHaveBeenCalled()
+      expect(run.deliver).not.toHaveBeenCalled()
+      expect(readConversationEntry(run.store.dir, 'CYAU-353', 'autopilot').status).toBe('ok')
+      expect(run.log).toContain('# result_rewrite: lease-lost')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it.each([

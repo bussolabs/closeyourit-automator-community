@@ -16,7 +16,7 @@ import {appendLogFooter, boundedExcerpt, openLog, prune} from './logger'
 import {type SecretCapabilities} from './env-capabilities'
 import {type GithubTokenFetcher} from './github-token'
 import {ErrorCodes} from '../errors/error-codes'
-import {changedFilesSinceBase, conflictsWithBase, observedHeadSha, uncommittedFiles} from './ticket-delivery'
+import {changedFilesSinceBase, conflictsWithBase, observedHeadSha, observedTagCommit, uncommittedFiles} from './ticket-delivery'
 import {
   type TicketRunAfterResult,
   type TicketRunLifecycle,
@@ -33,7 +33,8 @@ import {
   type QueueDeferralReason,
 } from './client'
 import {
-  buildResultCorrectionPrompt, buildWorkflowReviewPrompt, NO_JSON_OBJECT_ISSUE, parseWorkflowResultDetailed, parseWorkflowReview,
+  buildResultCorrectionPrompt, buildWorkflowReviewPrompt, type MeasuredDelivery, NO_JSON_OBJECT_ISSUE, parseWorkflowResultDetailed,
+  parseWorkflowReview,
 } from './typed-workflow'
 import {runOpencodeResultReview} from './review-execution'
 import {type ReviewerId} from './route'
@@ -58,6 +59,7 @@ import {
   type ConversationStore,
   newConversationId,
   recordConversation,
+  RESULT_REWRITE_TIMEOUT_S,
 } from './agent-conversation'
 import {redactSecrets} from './secret-redaction'
 import {type ReviewMode} from './review'
@@ -555,6 +557,31 @@ function recordDelivery(
     ...(syntheticResult ? {synthetic_result: syntheticResult} : {}),
   }, excerpt)
   return {...record, logAppended}
+}
+
+/**
+ * CYAU-307 — how the one rewrite of an unreadable result ended. `ok` carries the result that is now read; `failed`
+ * says why (`timeout`, an error code, or `unreadable result` with its `issues`). A day of run logs counts them.
+ */
+export interface ResultRewrite {
+  outcome: 'ok' | 'failed' | 'empty' | 'lease-lost' | 'interrupted' | 'not-attempted'
+  value?: Record<string, unknown>
+  detail?: string
+  issues?: string[]
+}
+
+/** A session that answered nothing: no text at all, or Claude's result envelope with an empty `result`. */
+function isEmptyAgentOutput(stdout: string): boolean {
+  const text = stdout.trim()
+  if (text === '') return true
+  try {
+    const parsed = JSON.parse(text) as unknown
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false
+    const result = (parsed as {result?: unknown}).result
+    return typeof result === 'string' && result.trim() === ''
+  } catch {
+    return false
+  }
 }
 
 /** A line with a cap and an explicit cut marker: the reader knows a piece is missing. */
@@ -1274,11 +1301,22 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
         let freshReason: string | undefined
         // A resumed conversation is broken when it fails, or ends without a result the phase can read. A quota limit
         // or a timeout is not the conversation's fault: a new one would meet the same wall.
+        // CYRA-1197 — what git knows about the delivery, for a report that forgot the commit or the files. CYAU-361 — at
+        // the staging step, the commit a stable tag points to in the local copy. One place for every reading of the result.
+        const measuredFacts = (): MeasuredDelivery | undefined => {
+          if (ticketRun === undefined) return undefined
+          const cwd = ticketRun.authorizedCwd
+          if (workflowDelivery?.executionPhase === 'autopilot') {
+            return {headSha: observedHeadSha(cwd), changedFiles: changedFilesSinceBase(cwd, 'origin/HEAD')}
+          }
+          if (workflowDelivery?.executionPhase === 'closer_staging') return {tagCommit: (tag) => observedTagCommit(cwd, tag)}
+          return undefined
+        }
         const resumeBroke = (raw: RunResult): boolean => {
           if (raw.status === 'timeout') return false
           if (raw.status === 'failure') return !raw.quotaLimit
           return workflowDelivery !== undefined &&
-            !parseWorkflowResultDetailed(raw.stdout, workflowDelivery.executionPhase, undefined, assignedReleaseVersion(effectiveAction)).value
+            !parseWorkflowResultDetailed(raw.stdout, workflowDelivery.executionPhase, measuredFacts(), assignedReleaseVersion(effectiveAction)).value
         }
         // CYAU-353 — the correction the next round of the loop runs instead of a new session: the same conversation is
         // resumed with the list of format errors, and asked to rewrite only its result.
@@ -1292,11 +1330,15 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
           work: WorkSnapshot
         } | undefined
         while (true) {
-          const attemptAction = retryPrompt
+          const correction = pendingCorrection
+          const baseAttemptAction = retryPrompt
             ? {...effectiveAction, run: addRetryFindings(retryPrompt, originalRun)}
             : effectiveAction
-          const correction = pendingCorrection
+          const attemptAction = correction
+            ? {...baseAttemptAction, timeout: Math.min(baseAttemptAction.timeout ?? RESULT_REWRITE_TIMEOUT_S, RESULT_REWRITE_TIMEOUT_S)}
+            : baseAttemptAction
           pendingCorrection = undefined
+          let resultRewrite: (ResultRewrite & {unreadIssues: string[]}) | undefined
           // How the correction went, for the run log: requested, delivered, discarded or not attempted (and why).
           let correctionOutcome: string | undefined
           let correctionIssues: string[] | undefined
@@ -1373,10 +1415,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
                 discarded = `correction session ended with ${sessionRaw.status} (${sessionRaw.errorCode ?? 'no error code'})`
               } else {
                 // Read as the delivery below reads it, with the facts git knows.
-                const measured = workflowDelivery.executionPhase === 'autopilot' && ticketRun !== undefined
-                  ? {headSha: observedHeadSha(ticketRun.authorizedCwd), changedFiles: changedFilesSinceBase(ticketRun.authorizedCwd, 'origin/HEAD')}
-                  : undefined
-                const corrected = parseWorkflowResultDetailed(sessionRaw.stdout, workflowDelivery.executionPhase, measured,
+                const corrected = parseWorkflowResultDetailed(sessionRaw.stdout, workflowDelivery.executionPhase, measuredFacts(),
                                                               assignedReleaseVersion(effectiveAction))
                 if (!corrected.value) {
                   discarded = 'corrected result still unreadable'
@@ -1392,6 +1431,10 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
               } else {
                 correctionOutcome = 'delivered, the same conversation rewrote its result'
               }
+              resultRewrite = {
+                outcome: discarded ? (sessionRaw.status === 'success' && isEmptyAgentOutput(sessionRaw.stdout) ? 'empty' : 'failed') : 'ok',
+                unreadIssues: correction.issues,
+              }
             }
             result = raw
             // CYAU-285 — a resumed conversation that breaks is not this phase's outcome: nothing is delivered nor
@@ -1399,6 +1442,13 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
             // its outcome is judged above.
             if (conversation?.mode === 'resume' && !correction && !leaseLost() && !(lifecycleSignal?.aborted ?? false) && resumeBroke(raw)) {
               resumeFailed = true
+              if (raw.status === 'success' && workflowDelivery) {
+                resultRewrite = {
+                  outcome: 'not-attempted', detail: 'resumed conversation, starting a new one',
+                  unreadIssues: parseWorkflowResultDetailed(raw.stdout, workflowDelivery.executionPhase, measuredFacts(),
+                                                           assignedReleaseVersion(effectiveAction)).issues,
+                }
+              }
               agentResult = normalizeAgentResult({runtime: runtime.id, action: name, result: raw})
               return
             }
@@ -1423,12 +1473,9 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
             // An UNINTERPRETABLE output is a different case (CYAU-192): the session ended fine, it is the
             // result format that does not match, and the reason goes on the ticket — see the branch below.
             if (workflowDelivery && effectiveAction.type !== 'shell' && raw.status === 'success' && lifecycleResult?.outcome !== 'retry') {
-              // CYRA-1197 — what git knows about the delivery, for a report that forgot the commit or the files.
-              const measured = workflowDelivery.executionPhase === 'autopilot' && ticketRun !== undefined
-                ? {headSha: observedHeadSha(ticketRun.authorizedCwd), changedFiles: changedFilesSinceBase(ticketRun.authorizedCwd, 'origin/HEAD')}
-                : undefined
               // CYAU-342 — the number the server assigned decides whether a stable tag may close the staging step.
-              const parsedResult = parseWorkflowResultDetailed(raw.stdout, workflowDelivery.executionPhase, measured,
+              // CYAU-361 — any other stable number, found in the local copy, becomes `already-in-production`.
+              const parsedResult = parseWorkflowResultDetailed(raw.stdout, workflowDelivery.executionPhase, measuredFacts(),
                                                                assignedReleaseVersion(effectiveAction))
               const structured = parsedResult.value
               // The reviewer is the engine the server names (CYAU-226), on both paths (the diff review is run by the
@@ -1478,6 +1525,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
                     return
                   }
                   correctionOutcome = `not attempted, ${refusal ?? 'work not measurable'}`
+                  resultRewrite = {outcome: 'not-attempted', unreadIssues: parsedResult.issues}
                 }
                 // The session ended without a result readable against the phase schema. The local
                 // outcome stays a failure with its cause (C422-WORKFLOW-001), and the output excerpt
@@ -1509,8 +1557,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
                 // CYRA-1197 — an agent that met a conflict with main and described it in the wrong shape left the
                 // ticket retrying the same session. The host measures the conflict itself: when it is real, the
                 // block says `merge_conflict` and the server starts the round that resolves it.
-                const mergeConflict = workflowDelivery.executionPhase === 'autopilot' && ticketRun !== undefined &&
-                  conflictsWithBase(ticketRun.authorizedCwd, 'origin/HEAD')
+                const mergeConflict = sessionCwd !== undefined && conflictsWithBase(sessionCwd, 'origin/HEAD')
                 const synthetic = syntheticBlockedResult({
                   phase: workflowDelivery.executionPhase, code: ticketCode, issues: parsedResult.issues, stdout: raw.stdout,
                   mergeConflict,
@@ -1917,6 +1964,17 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
             })
           } else if (conversationReason && execution.result.logPath) {
             appendLogFooter(execution.result.logPath, {conversation_reason: conversationReason})
+          }
+          if (correction && (execution.leaseLost || opts.signal?.aborted)) {
+            resultRewrite = {
+              outcome: execution.leaseLost ? 'lease-lost' : 'interrupted', unreadIssues: correction.issues,
+            }
+          }
+          if (resultRewrite && execution.result.logPath) {
+            appendLogFooter(execution.result.logPath, {
+              result_unread_fields: boundedLine(resultRewrite.unreadIssues.join(' | '), ISSUES_FOOTER_CHARS),
+              result_rewrite: resultRewrite.outcome,
+            })
           }
           // CYAU-353 — the run log says whether the unreadable result was corrected, how it ended, and with which errors.
           if (correctionOutcome && execution.result.logPath) {

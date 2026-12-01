@@ -71,6 +71,10 @@ export const CONVERSATION_RESUME_PROMPT = [
   'and end with the final result the original instruction asks for, in the same format.',
 ].join(' ')
 
+
+/** CYAU-307 — rewriting a final result is short work: past this it is stopped and today's block is delivered. */
+export const RESULT_REWRITE_TIMEOUT_S = 300
+
 /** The text a resumed conversation receives: the automator's own when there is one, the restart one otherwise. */
 export function resumePrompt(conversation: {prompt?: string}): string {
   return conversation.prompt?.trim() ? conversation.prompt : CONVERSATION_RESUME_PROMPT

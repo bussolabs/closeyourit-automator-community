@@ -65,7 +65,12 @@ export interface SyntheticBlockedInput {
  * remaining piece through.
  */
 export function unparsableReason(issues: string[]): string {
-  return `${UNPARSABLE_REASON_PREFIX}${boundedReason(issues.join('; '))}`
+  return `${UNPARSABLE_REASON_PREFIX}${unparsableFindings(issues)}`
+}
+
+/** The findings alone, redacted and cut: the reason on the ticket and the rewrite request (CYAU-307) say the same. */
+export function unparsableFindings(issues: string[]): string {
+  return boundedReason(issues.join('; '))
 }
 
 /** Redacted and cleaned of control sequences, THEN cut: the same order for every reason that leaves the machine. */

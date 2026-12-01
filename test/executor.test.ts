@@ -1716,6 +1716,23 @@ describe('runAction with a Codex conversation', () => {
     expect(fs.readFileSync(outcome.logPath, 'utf8')).toContain('usage limit reached')
   })
 
+  // CYAU-307 — the rewrite of an unreadable result is a resume with its own request: the result still comes from
+  // the file, never from the event stream.
+  it('a resume asking for the result again writes it to the file, and that is the result read', async () => {
+    const prompt = 'Write only the final result again.'
+    const {spawn, calls} = codexSpawn(stream, result)
+    const outcome = await run(spawn, {conversation: {mode: 'resume', id: threadId, prompt}})
+    const args = calls[0].args
+    expect(args).toContain('resume')
+    expect(args).toContain('--json')
+    expect(args.slice(-3)).toEqual(['--', threadId, prompt])
+    const file = args[args.indexOf('--output-last-message') + 1]
+    expect(path.dirname(file)).toBe(os.tmpdir())
+    expect(outcome.status).toBe('success')
+    expect(outcome.stdout).toBe(result)
+    expect(outcome.stdout).not.toContain('thread.started')
+  })
+
   it('a failing name handler never breaks the session', async () => {
     const outcome = await run(codexSpawn(stream, result).spawn, {
       conversation: {mode: 'new'}, onConversationStarted: () => { throw new Error('registry down') },
