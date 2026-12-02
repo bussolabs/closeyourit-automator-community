@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.69.17-beta.1] - 2026-12-02
+
+### Fixed
+
+- **L'aggiornamento orario non riavvia più il programma quando non c'è niente di nuovo.** Il riavvio resta solo con una versione nuova o con le CLI dei modelli cambiate, così il giro e il giudice non vengono più interrotti. (CYAU-364)
+- **La protezione sugli invii non rifiuta più i comandi normali con variabili o tilde.** `cat ~/file` ed `echo $HOME` passano; un invio costruito con simboli speciali resta rifiutato. (CYAU-363)
+
 ## [0.69.16] - 2026-12-01
 
 ### Fixed

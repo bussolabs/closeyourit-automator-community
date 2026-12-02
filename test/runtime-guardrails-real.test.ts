@@ -74,8 +74,17 @@ describe('real Claude guardrail · PreToolUse contract', () => {
     ["ka''mal deploy", 'block-production.mjs'],
     ["bin/rails db:dro''p", 'block-destructive-db.mjs'],
     ["echo ticket/foo; git push origin m''ain", 'guard-branch-push.mjs'],
+    ['x=$(echo git); $x push origin main', 'guard-branch-push.mjs'],
+    ['if true; then $g $p origin main; fi', 'guard-branch-push.mjs'],
+    ['$(printf gi)t p$(printf us)h origin main', 'guard-branch-push.mjs'],
+    ["setsid $'\\x67\\x69\\x74' $'\\x70\\x75\\x73\\x68' origin main", 'guard-branch-push.mjs'],
   ])('blocks the adversarial shell form %s', (command, hook) => {
     expect(claudeHook(hook, command).status).toBe(2)
+  })
+
+  // CYAU-363 — an ordinary command with an expansion in its arguments is not a push.
+  it.each(['cat ~/file', 'echo $HOME'])('guard-branch-push lets %s through with exit 0', (command) => {
+    expect(claudeHook('guard-branch-push.mjs', command).status).toBe(0)
   })
 
   it.each([

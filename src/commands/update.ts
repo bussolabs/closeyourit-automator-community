@@ -457,8 +457,8 @@ export default class Update extends BaseCommand {
 
   /**
    * CYAU-209 — brings Claude and Codex to the versions pinned in the release and really tests them. Runs while holding
-   * the lock and BEFORE runUpdate, which restarts the service even when it is already up to date: the daemon snapshots the
-   * launchers at startup, so without that restart it would reject the CLIs just changed. The versions are those
+   * the lock and BEFORE runUpdate, which restarts an up-to-date service only when these CLIs changed (CYAU-364): the daemon
+   * snapshots the launchers at startup, so without that restart it would reject the CLIs just changed. The versions are those
    * of the binary running `update`: after a release jump they align at the next hourly round.
    */
   protected reconcileRuntimes(): Promise<PinResult> {
@@ -678,7 +678,9 @@ export default class Update extends BaseCommand {
     let result: UpdateResult
     try {
       result = runUpdate(
-        {installRoot, channel, serverVersion, allowDowngrade, targetVersion, skipServicePreflight},
+        // CYAU-364 — restart a current release only when the model CLIs changed (the daemon snapshots them at start).
+        {installRoot, channel, serverVersion, allowDowngrade, targetVersion, skipServicePreflight,
+          restartWhenCurrent: pins?.outcome === 'updated'},
         probe,
       )
     } catch (error) {

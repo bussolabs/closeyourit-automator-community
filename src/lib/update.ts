@@ -550,6 +550,11 @@ export interface RunUpdateInput {
   /** Forces a specific channel version (pin), bypassing the "latest" selection. */
   targetVersion?: string | null
   /**
+   * CYAU-364 — on `up-to-date`, restart and reconcile the running service (default true). The hourly update passes
+   * false when nothing changed (same version, same model CLIs): a restart there only cut rounds short.
+   */
+  restartWhenCurrent?: boolean
+  /**
    * Explicit recovery path (CYAU-156): the service gates run with the INSTALLED binary, so a defect in them
    * makes any later release unreachable — the fixed code never runs. With
    * explicit consent the gates are not queried and the update updates ONLY the managed bytes: no
@@ -949,7 +954,7 @@ function executeUpdate(input: RunUpdateInput, probe: UpdateProbe): UpdateResult 
       reasons.push(sel.reason)
       for (const s of sel.skipped) reasons.push(`scartata ${s.version}: ${s.reason}`)
       if (sel.decision === 'up-to-date') {
-        if (serviceUp) {
+        if (serviceUp && input.restartWhenCurrent !== false) {
           try {
             const activeTarget = probe.readCurrentTarget()
             if (activeTarget === null || current === null) {

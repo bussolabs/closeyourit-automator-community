@@ -674,6 +674,18 @@ describe('runUpdate — verified, atomic update with rollback', () => {
     expect(calls.commitService).toBe(1)
   })
 
+  // CYAU-364 — the hourly update restarted the daemon even with nothing new: 66 useless restarts out of 77 in a
+  // week, each one cutting a round and the supporter short. With nothing to reconcile it leaves the service alone.
+  it('already on the latest version with nothing changed → leaves the running service alone', () => {
+    const {probe, calls} = fakeProbe({current: '1.2.0', manifest: m})
+    const res = runUpdate({installRoot: '/opt/a', channel: 'stable', restartWhenCurrent: false}, probe)
+    expect(res.outcome).toBe('up-to-date')
+    expect(calls.restart).toBe(0)
+    expect(calls.guardrails).toEqual([])
+    expect(calls.download).toEqual([])
+    expect(calls.commitService).toBe(0)
+  })
+
   it('already active pin with failed health restores and finalizes the legacy service', () => {
     const {probe, calls} = fakeProbe({current: '1.2.0', manifest: m, healthy: false})
     const result = runUpdate({
