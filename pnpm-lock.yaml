@@ -7,6 +7,7 @@ settings:
 overrides:
   brace-expansion@<2.1.7: 2.1.7
   brace-expansion@>=5.0.0 <5.0.12: 5.0.12
+  cross-spawn@<7.1.0: 7.1.0
   fast-uri@<3.1.7: 3.1.7
   nanoid@<3.3.18: 3.3.18
   postcss@<8.5.23: 8.5.23
@@ -547,8 +548,8 @@ packages:
     resolution: {integrity: sha512-ypfPFcAXHuAZRCzo3vJL6ltENzniTjwe/qsLleH1V2/7SRDjgvRQyrLmumFTLmjFax4IuSxfGXEn79fozXcJog==}
     engines: {node: '>=18.0'}
 
-  cross-spawn@7.0.6:
-    resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
+  cross-spawn@7.1.0:
+    resolution: {integrity: sha512-/PHUIV1x/hZLpJN8KmyV2aYkT8pll4RjQ59TmhwkL/9B4HdOtlBQ2pos6iB2cfVRzpGHk3HXlRa8sdVYrPjIYw==}
     engines: {node: '>= 8'}
 
   debug@4.4.3:
@@ -1440,7 +1441,7 @@ snapshots:
 
   croner@8.1.2: {}
 
-  cross-spawn@7.0.6:
+  cross-spawn@7.1.0:
     dependencies:
       path-key: 3.1.1
       shebang-command: 2.0.0
@@ -1514,7 +1515,7 @@ snapshots:
 
   foreground-child@3.3.1:
     dependencies:
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.0
       signal-exit: 4.1.0
 
   fsevents@2.3.3:

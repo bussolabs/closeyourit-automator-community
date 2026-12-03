@@ -16,6 +16,13 @@ allowBuilds:
 # 2.1.6 and 5.0.11, moderate up to 2.1.7 and 5.0.12): both branches forced to the latest fixed one
 # (See CYAU-257).
 #
+# cross-spawn < 7.1.0 is vulnerable to command injection on Windows when spawning batch files
+# (CVE-2026-137199, GHSA-ghv9-86vm-4v8m, critical, CWE-78): an argument forwarded by a .bat/.cmd
+# outside node_modules/.bin is parsed twice by cmd.exe and can break out of its quotes.
+# Transitive dependency via @vitest/coverage-v8 -> test-exclude -> glob -> foreground-child, the
+# only one in the lockfile (7.0.6): test toolchain, never in the published package. Forces the
+# fixed 7.1.0, a minor of the same 7.x series accepted by foreground-child (`^7.0.6`). See CYAU-362.
+#
 # fast-uri < 3.1.5 is vulnerable to host confusion via backslash authority introducer
 # (CVE-2026-18446, GHSA-7p8r-x3mc-p8w7, high). Transitive dependency via ajv; forced to
 # 3.1.5. See CYAU-148. That fix was not enough: 3.1.5 remains exposed to four
@@ -83,6 +90,7 @@ allowBuilds:
 overrides:
   "brace-expansion@<2.1.7": "2.1.7"
   "brace-expansion@>=5.0.0 <5.0.12": "5.0.12"
+  "cross-spawn@<7.1.0": "7.1.0"
   "fast-uri@<3.1.7": "3.1.7"
   "nanoid@<3.3.18": "3.3.18"
   "postcss@<8.5.23": "8.5.23"

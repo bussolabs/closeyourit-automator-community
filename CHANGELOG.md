@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.69.19] - 2026-12-03
+
+### Security
+
+- **La libreria cross-spawn usata dagli strumenti di test passa alla versione 7.1.0.** La versione 7.0.6 permetteva di iniettare comandi su Windows quando si avviano file batch. Il programma pubblicato non cambia. (CYAU-362)
+
 ## [0.69.18] - 2026-12-02
 
 ### Fixed
