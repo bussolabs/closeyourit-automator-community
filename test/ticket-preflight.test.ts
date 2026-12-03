@@ -342,8 +342,51 @@ describe('defaultTicketCliProbe', () => {
     await expect(cli.loadTicket('CYAU', 'CYAU-34', '/repo')).resolves.toBeNull()
     mockedSpawn.mockReturnValueOnce({status: 0, stdout: '{'} as never)
     await expect(cli.loadTicket('CYAU', 'CYAU-34', '/repo')).resolves.toBeNull()
+    // Valid JSON without a ticket in it is as unreadable as broken JSON: a failure, never a null ticket.
+    mockedSpawn.mockReturnValueOnce({status: 0, stdout: JSON.stringify({data: {code: 'CYAU-34'}})} as never)
+    await expect(cli.readTicket('CYAU', 'CYAU-34', '/repo')).resolves.toEqual({
+      failure: {status: 0, detail: 'risposta di cyi non leggibile', retryable: false},
+    })
     mockedSpawn.mockReturnValueOnce({status: 0, error: new Error('spawn')} as never)
     await expect(cli.publishComment('CYAU', 'CYAU-34', 'marker')).resolves.toBe(false)
+  })
+
+  // CYAU-338 — the read kept only «not available»: a `cyi` missing from PATH looked like any other failure.
+  it('a failed read keeps the exit code and the head of the error, without secrets', async () => {
+    const cli = defaultTicketCliProbe()
+    mockedSpawn.mockReturnValueOnce({status: 127, stdout: '', stderr: 'sh: 1: cyi: not found\n'} as never)
+    await expect(cli.readTicket('CYAU', 'CYAU-34', '/repo')).resolves.toEqual({
+      failure: {status: 127, detail: 'sh: 1: cyi: not found', retryable: false},
+    })
+    expect(mockedSpawn).toHaveBeenLastCalledWith('cyi', ['tickets', 'show', 'CYAU-34', '-p', 'CYAU', '--json'],
+      expect.objectContaining({stdio: ['ignore', 'pipe', 'pipe']}))
+
+    const token = `cyi_ah_${'a'.repeat(40)}`
+    const long = Array.from({length: 10}, (_, i) => `riga ${i} ${'x'.repeat(80)}`).join('\n')
+    mockedSpawn.mockReturnValueOnce({status: 1, stdout: '', stderr: `401 Unauthorized token=${token}\n${long}`} as never)
+    const denied = await cli.readTicket('CYAU', 'CYAU-34', '/repo')
+    expect(denied).toMatchObject({failure: {status: 1, retryable: false}})
+    const detail = 'failure' in denied ? denied.failure.detail : ''
+    expect(detail).not.toContain(token)
+    expect(detail).toContain('[REDACTED]')
+    expect(detail.length).toBeLessThanOrEqual(300)
+    expect(detail).not.toContain('riga 3')
+  })
+
+  it('network down, timeout and overloaded server are transient; a missing command is not', async () => {
+    const cli = defaultTicketCliProbe()
+    const timeout = Object.assign(new Error('spawnSync cyi ETIMEDOUT'), {code: 'ETIMEDOUT'})
+    mockedSpawn.mockReturnValueOnce({status: null, error: timeout, stdout: '', stderr: ''} as never)
+    await expect(cli.readTicket('CYAU', 'CYAU-34', '/repo')).resolves.toMatchObject({failure: {status: null, retryable: true}})
+    mockedSpawn.mockReturnValueOnce({status: 1, stdout: '', stderr: 'getaddrinfo EAI_AGAIN closeyour.it'} as never)
+    await expect(cli.readTicket('CYAU', 'CYAU-34', '/repo')).resolves.toMatchObject({failure: {retryable: true}})
+    mockedSpawn.mockReturnValueOnce({status: 1, stdout: '', stderr: 'HTTP 503 Service Unavailable'} as never)
+    await expect(cli.readTicket('CYAU', 'CYAU-34', '/repo')).resolves.toMatchObject({failure: {retryable: true}})
+    const missing = Object.assign(new Error('spawnSync cyi ENOENT'), {code: 'ENOENT'})
+    mockedSpawn.mockReturnValueOnce({status: null, error: missing, stdout: '', stderr: ''} as never)
+    await expect(cli.readTicket('CYAU', 'CYAU-34', '/repo')).resolves.toEqual({
+      failure: {status: null, detail: 'spawnSync cyi ENOENT', retryable: false},
+    })
   })
 })
 
@@ -1866,6 +1909,70 @@ describe('buildTicketPreflight — wiring operativo daemon/tick', () => {
       project: 'CYAU', code: 'CYAU-99', cwd: '/repo', title: 'Altro', comments: [],
     }))})
     await expect(build(mismatch)('worker', action(), runtimeContext)).resolves.toMatchObject({outcome: 'stop'})
+  })
+
+  // CYAU-338 — AC-1: the stop written in the log carries the exit code and the message of the failed read.
+  it('a read failed with «command not found» → stop whose reason carries code and message', async () => {
+    const readTicket = vi.fn(async () => ({failure: {status: 127, detail: 'sh: 1: cyi: not found', retryable: false}}))
+    const p = probe({readTicket})
+    const decision = await build(p, {ticketReadRetryDelaysMs: [0, 0]})('worker', action(), runtimeContext)
+
+    expect(decision).toMatchObject({outcome: 'stop', state: 'blocked'})
+    expect(decision.reason).toBe('dettaglio ticket non disponibile: cyi uscito con codice 127 (sh: 1: cyi: not found) (fail-closed)')
+    expect(decision.audit).toEqual([{phase: 'guidance', state: 'failed', reason: decision.reason}])
+    expect(readTicket).toHaveBeenCalledTimes(1)
+    expect(p.loadPolicy).not.toHaveBeenCalled()
+  })
+
+  // AC-2: the first read finds the network down, the second one passes and the work starts.
+  it('a read failed for network down is retried, and the work starts when the next one passes', async () => {
+    const ticket = await probe().loadTicket('CYAU', 'CYAU-34', '/repo')
+    const readTicket = vi.fn()
+      .mockResolvedValueOnce({failure: {status: 1, detail: 'getaddrinfo EAI_AGAIN closeyour.it', retryable: true}})
+      .mockResolvedValueOnce({ticket})
+    const p = probe({readTicket})
+
+    await expect(build(p, {ticketReadRetryDelaysMs: [0, 0]})('worker', action(), runtimeContext)).resolves.toMatchObject({
+      outcome: 'admit', state: 'ready',
+    })
+    expect(readTicket).toHaveBeenCalledTimes(2)
+  })
+
+  // R-2: at most 2 more reads; then the ticket goes back with the shortest wait, it is not held.
+  it('a transient error that stays → 3 reads in all, then a stop that marks a temporary failure', async () => {
+    const readTicket = vi.fn(async () => ({failure: {status: 1, detail: 'HTTP 503 Service Unavailable', retryable: true}}))
+    const decision = await build(probe({readTicket}), {ticketReadRetryDelaysMs: [0, 0]})('worker', action(), runtimeContext)
+
+    expect(readTicket).toHaveBeenCalledTimes(3)
+    expect(decision).toMatchObject({outcome: 'stop', state: 'blocked'})
+    expect(decision.reason).toBe('dettaglio ticket non disponibile: cyi uscito con codice 1 (HTTP 503 Service Unavailable) dopo 3 tentativi (fail-closed)')
+    expect(queueStopReason(decision as never)).toBe('temporary_failure')
+  })
+
+  // AC-4: access denied is permanent: one read and the stop.
+  it('a read refused with access denied → one read only, and the stop', async () => {
+    const readTicket = vi.fn(async () => ({failure: {status: 1, detail: '403 Forbidden: access denied', retryable: false}}))
+    const delays = [60_000, 60_000]
+    const decision = await build(probe({readTicket}), {ticketReadRetryDelaysMs: delays})('worker', action(), runtimeContext)
+
+    expect(readTicket).toHaveBeenCalledTimes(1)
+    expect(decision).toMatchObject({
+      outcome: 'stop', state: 'blocked',
+      reason: 'dettaglio ticket non disponibile: cyi uscito con codice 1 (403 Forbidden: access denied) (fail-closed)',
+    })
+  })
+
+  it('the pause between reads does not block the process, and a shutdown cuts it short', async () => {
+    const readTicket = vi.fn(async () => ({failure: {status: null, detail: 'spawnSync cyi ETIMEDOUT', retryable: true}}))
+    const controller = new AbortController()
+    const pending = build(probe({readTicket}), {ticketReadRetryDelaysMs: [60_000, 60_000]})(
+      'worker', action(), {...runtimeContext, signal: controller.signal},
+    )
+    await vi.waitFor(() => expect(readTicket).toHaveBeenCalledTimes(1))
+    controller.abort()
+
+    await expect(pending).resolves.toMatchObject({outcome: 'stop', state: 'blocked'})
+    expect(readTicket).toHaveBeenCalledTimes(2)
   })
 
   it('already closed ticket → stop before Guidance, policy, budget and lease', async () => {

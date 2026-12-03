@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.69.18] - 2026-12-02
+
+### Fixed
+
+- **Gli agenti Codex trovano sempre lo strumento dei ticket.** I loro comandi non passano più dalla shell di accesso, che su alcune macchine toglieva la cartella dello strumento. Se la lettura del ticket fallisce, il registro riporta il codice e le prime righe dell'errore, senza segreti; un errore passeggero viene ritentato fino a 2 volte. (CYAU-338)
+
 ## [0.69.17-beta.1] - 2026-12-02
 
 ### Fixed

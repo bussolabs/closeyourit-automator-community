@@ -86,6 +86,7 @@ import {
 } from './runner'
 import {composeRetryRun, extractRetryFindings, RETRY_FINDINGS_SEPARATOR} from './claude'
 import {redactSecrets} from './secret-redaction'
+import {isRetryableRemoteFailure} from './delivery-errors'
 import {sessionCostUsd} from './session-cost'
 import {type Action} from './schema'
 import {authorizeActionCwd} from './executor'
@@ -108,9 +109,26 @@ import {
 } from './ticket-coordinator'
 
 const CLI_TIMEOUT_MS = 15_000
+// CYAU-338 — pauses before the 2 further reads of a ticket after a transient error: short, and awaited without
+// blocking the process.
+const TICKET_READ_RETRY_DELAYS_MS = [1_000, 3_000]
+const TICKET_READ_DETAIL_LINES = 3
+const TICKET_READ_DETAIL_CHARS = 300
+
+/** Why `cyi tickets show` did not return the ticket: exit code and the first lines of its error, without secrets. */
+export interface TicketReadFailure {
+  status: number | null
+  detail: string
+  /** Network down, timeout or overloaded server: the same read may pass in a moment. */
+  retryable: boolean
+}
+
+export type TicketReadOutcome = {ticket: TicketDetail} | {failure: TicketReadFailure}
 
 export interface TicketPreflightProbe {
   loadTicket(project: string, code: string, cwd: string): Promise<TicketDetail | null>
+  /** CYAU-338 — like `loadTicket`, but says why the read failed. Without it a failure has no detail and no retry. */
+  readTicket?(project: string, code: string, cwd: string): Promise<TicketReadOutcome>
   publishComment(project: string, code: string, body: string): Promise<boolean>
   /** undefined = limits channel not configured (backward compat); null = configured but not attestable. */
   loadPolicy(project: string, repository: string, now: Date): Promise<LimitsPolicy | null | undefined>
@@ -131,6 +149,8 @@ export interface BuildTicketPreflightOptions {
    */
   readClarificationState?: typeof readClarificationState
   now?: () => Date
+  /** CYAU-338 — pauses before each further read of the ticket after a transient error; injected by the tests. */
+  ticketReadRetryDelaysMs?: readonly number[]
   reserveLimits?: ReserveLimitsFn
   authorizeCwd?: (action: Action, context: ActionPreflightContext) => string
   attestRepository?: (cwd: string, repository: string) => boolean
@@ -1336,22 +1356,45 @@ export function makeTicketLeaseProvider(secrets: Secrets, options: TicketLeasePr
   }
 }
 
-/** Real CLI probe: separate argv, hard timeout, no shell and no remote output reported in the logs. */
-export function defaultTicketCliProbe(): Pick<TicketPreflightProbe, 'loadTicket' | 'publishComment'> {
+/**
+ * The first lines of a failed command's error, for the log. Secrets are redacted on the whole text BEFORE cutting
+ * it, so a cut never leaves half a token in clear.
+ */
+export function ticketReadDetail(stderr: string, error?: Error): string {
+  const text = [error?.message ?? '', stderr].join('\n')
+  const lines = redactSecrets(text).split(/\r?\n/u).map((line) => line.trim()).filter(Boolean)
+  return lines.slice(0, TICKET_READ_DETAIL_LINES).join(' | ').slice(0, TICKET_READ_DETAIL_CHARS)
+}
+
+/** Real CLI probe: separate argv, hard timeout, no shell; of a failed read only the redacted error head is kept. */
+export function defaultTicketCliProbe(): Required<Pick<TicketPreflightProbe, 'loadTicket' | 'readTicket' | 'publishComment'>> {
+  const readTicket = async (project: string, code: string, cwd: string): Promise<TicketReadOutcome> => {
+    const result = spawnSync('cyi', ['tickets', 'show', code, '-p', project, '--json'], {
+      cwd,
+      encoding: 'utf8',
+      timeout: CLI_TIMEOUT_MS,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const status = result.status ?? null
+    if (status !== 0 || result.error) {
+      const stderr = typeof result.stderr === 'string' ? result.stderr : ''
+      // The spawn's own error counts too: a timeout (ETIMEDOUT) is transient, a missing command (ENOENT) is not.
+      const retryable = isRetryableRemoteFailure({status, stdout: '', stderr: `${result.error?.message ?? ''}\n${stderr}`})
+      return {failure: {status, detail: ticketReadDetail(stderr, result.error), retryable}}
+    }
+    let ticket: TicketDetail | null = null
+    try {
+      ticket = parseTicketDetail(JSON.parse(result.stdout), project, cwd)
+    } catch {
+      /* broken JSON: as unreadable as an answer without a ticket in it */
+    }
+    return ticket ? {ticket} : {failure: {status, detail: 'risposta di cyi non leggibile', retryable: false}}
+  }
   return {
+    readTicket,
     async loadTicket(project, code, cwd) {
-      const result = spawnSync('cyi', ['tickets', 'show', code, '-p', project, '--json'], {
-        cwd,
-        encoding: 'utf8',
-        timeout: CLI_TIMEOUT_MS,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      })
-      if (result.status !== 0 || result.error) return null
-      try {
-        return parseTicketDetail(JSON.parse(result.stdout), project, cwd)
-      } catch {
-        return null
-      }
+      const outcome = await readTicket(project, code, cwd)
+      return 'ticket' in outcome ? outcome.ticket : null
     },
     async publishComment(project, code, body) {
       const result = spawnSync('cyi', ['tickets', 'comment', code, '-p', project, '--body', body, '--json'], {
@@ -1362,6 +1405,47 @@ export function defaultTicketCliProbe(): Pick<TicketPreflightProbe, 'loadTicket'
       return result.status === 0 && !result.error
     },
   }
+}
+
+type TicketReadResult = (TicketReadOutcome | {ticket: null}) & {attempts: number}
+
+/**
+ * CYAU-338 — reads the ticket, and reads it again after each pause while the error is transient (network down,
+ * timeout, overloaded server): at most `delaysMs.length` more times. A permanent error (access denied, missing
+ * command, unreadable answer) is not retried. The pauses are awaited, never slept: the daemon keeps going, and a
+ * shutdown cuts them short.
+ */
+async function readTicketWithRetry(
+  probe: TicketPreflightProbe,
+  project: string,
+  code: string,
+  cwd: string,
+  delaysMs: readonly number[],
+  signal?: AbortSignal,
+): Promise<TicketReadResult> {
+  if (!probe.readTicket) return {ticket: await probe.loadTicket(project, code, cwd), attempts: 1}
+  for (let attempts = 1; ; attempts += 1) {
+    const outcome = await probe.readTicket(project, code, cwd)
+    const delay = delaysMs[attempts - 1]
+    if ('ticket' in outcome || !outcome.failure.retryable || delay === undefined || signal?.aborted) {
+      return {...outcome, attempts}
+    }
+    await pause(delay, signal)
+  }
+}
+
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    const timer = setTimeout(resolve, ms)
+    signal?.addEventListener('abort', () => {
+      clearTimeout(timer)
+      resolve()
+    }, {once: true})
+  })
 }
 
 /**
@@ -1399,6 +1483,7 @@ export function buildTicketPreflight(options: BuildTicketPreflightOptions): Acti
   // ticket must not be able to raise the number of times the automation retries on it.
   const attemptsStore = options.attempts?.dir ?? ticketAttemptsDir()
   const attemptsLimit = options.attempts?.limit ?? maxTicketAttempts()
+  const retryDelaysMs = options.ticketReadRetryDelaysMs ?? TICKET_READ_RETRY_DELAYS_MS
   const preflight = async (
     name: string,
     action: Action,
@@ -1561,10 +1646,21 @@ export function buildTicketPreflight(options: BuildTicketPreflightOptions): Acti
           const reason = 'repository della cwd non corrisponde al target ticket (fail-closed)'
           return {outcome: 'stop', state: 'blocked', reason, audit: [{phase: 'guidance', state: 'failed', reason}]}
         }
-        const loaded = await options.probe.loadTicket(target.project, target.code, cwd)
+        const read = await readTicketWithRetry(options.probe, target.project, target.code, cwd, retryDelaysMs, context.signal)
+        const loaded = 'ticket' in read ? read.ticket : null
         if (!loaded || loaded.code.toLowerCase() !== target.code.toLowerCase()) {
-          const reason = 'dettaglio ticket non disponibile (fail-closed)'
-          return {outcome: 'stop', state: 'blocked', reason, audit: [{phase: 'guidance', state: 'failed', reason}]}
+          // CYAU-338 — the real error goes in the log: «not available» alone hid a `cyi` missing from PATH.
+          const failure = 'failure' in read ? read.failure : undefined
+          const reason = failure
+            ? `dettaglio ticket non disponibile: cyi uscito con codice ${failure.status ?? 'nessuno'}` +
+              `${failure.detail ? ` (${failure.detail})` : ''}` +
+              `${failure.retryable ? ` dopo ${read.attempts} tentativi` : ''} (fail-closed)`
+            : 'dettaglio ticket non disponibile (fail-closed)'
+          return {
+            outcome: 'stop', state: 'blocked', reason, audit: [{phase: 'guidance', state: 'failed', reason}],
+            // A transient error still there after the retries puts the ticket back with the shortest wait.
+            ...(failure?.retryable ? deferIntent('temporary_failure') : {}),
+          }
         }
         ticket = loaded
       }

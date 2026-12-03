@@ -140,6 +140,9 @@ function buildCodexSkillArgv(
     '-c', `permissions.${PERMISSIONS_PROFILE}.network.dangerously_allow_all_unix_sockets=true`,
     // The executor already builds the session env (cyi credential, no managed secrets): the skill scripts need it.
     '-c', 'shell_environment_policy.inherit="all"',
+    // CYAU-338 — Codex runs every command through a login shell, which rereads /etc/profile: there the system
+    // profile rewrites PATH and drops the folder of `cyi`. A plain shell keeps the PATH the automator passes.
+    '-c', 'allow_login_shell=false',
     '--model', action.model ?? CODEX_MODEL,
     // A resumed conversation already holds the original instruction: it is asked to carry on, not to start over,
     // or to rewrite its result (CYAU-353).

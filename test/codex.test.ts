@@ -175,6 +175,18 @@ describe('buildCodexArgv in skill-mode', () => {
     expect(argv.slice(-2)).toEqual(['--', 'Use $autopilot at /opt/skills/current/skills/autopilot/SKILL.md with this input: CYRA-7'])
   })
 
+  // CYAU-338 — a login shell rereads the system profile, which rewrites PATH without the folder of `cyi`: the agent
+  // could not read its own ticket. The exact key is pinned here: a Codex that renames it must break this test.
+  it('runs the commands of the session in a plain shell, with the PATH the automator passes', () => {
+    const argv = buildCodexArgv(codexAction({run: 'x', skill}), settingsFile(guardrails), undefined, {resolvePath: (p) => p})
+
+    const at = argv.indexOf('allow_login_shell=false')
+    expect(at).toBeGreaterThan(0)
+    expect(argv[at - 1]).toBe('-c')
+    expect(argv).toContain('shell_environment_policy.inherit="all"')
+    expect(argv.indexOf('allow_login_shell=false')).toBeLessThan(argv.indexOf('--'))
+  })
+
   it('a write phase may also write the Git data its ticket worktree commits to, and nothing else of the repository', () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-skill-git-')))
     const repo = path.join(root, 'repo')
