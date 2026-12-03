@@ -145,6 +145,65 @@ describe('persistent ticket cycle', () => {
     expect(prepareRepository).not.toHaveBeenCalled()
   })
 
+  it('allows managed Ruby output in setup compatibility only after successful provisioning', async () => {
+    for (const status of ['installed', 'failed'] as const) {
+      const prepareRepository = vi.fn()
+      const lifecycle = await provider(temporaryDirectory(), {prepareRepository,
+        loadGateAtRef: () => ({version: 1, setup: {run: 'prepare', timeout: 30, network: false}}),
+        provisionTools: async () => ({status: 'installed', detail: '', libraries: {status, detail: 'library outcome'}}),
+      }).prepare(input)
+      await lifecycle.beforeRuntime()
+      expect(prepareRepository).toHaveBeenCalledWith(expect.objectContaining({rubyLibrariesPrepared: status === 'installed'}))
+    }
+  })
+
+  it('prepares the gems first and then runs the project setup, when the project declares one', async () => {
+    const order: string[] = []
+    const prepareRepository = vi.fn(async () => { order.push('project setup') })
+    const lifecycle = await provider(temporaryDirectory(), {prepareRepository,
+      loadGateAtRef: () => ({version: 1, setup: {run: 'prepare', timeout: 30, network: false}}),
+      provisionTools: async () => { order.push('gems'); return {status: 'installed', detail: '', libraries: {status: 'installed', detail: ''}} },
+    }).prepare(input)
+    await lifecycle.beforeRuntime()
+    expect(order).toEqual(['gems', 'project setup'])
+  })
+
+  // CYAU-355 — gems that cannot be installed never count as a missing tool: noted, and the session starts.
+  it('starts the session and notes the error when only the library install fails', async () => {
+    const prepareRepository = vi.fn()
+    const runsBase = temporaryDirectory()
+    const written = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+    try {
+      const lifecycle = await provider(runsBase, {prepareRepository,
+        loadGateAtRef: () => ({version: 1, setup: {run: 'prepare', timeout: 30, network: false}}),
+        provisionTools: async () => ({status: 'installed', detail: '', libraries: {status: 'failed', detail: 'Could not find gem rails https://user:password@example.invalid/gems\nretry'}}),
+      }).prepare(input)
+      await expect(lifecycle.beforeRuntime()).resolves.toBeUndefined()
+      expect(prepareRepository).toHaveBeenCalled()
+      expect(written.mock.calls.map(([line]) => String(line)).join('')).toContain('Could not find gem rails')
+      expect(written.mock.calls.map(([line]) => String(line)).join('')).not.toContain('password')
+      await lifecycle.beforeRuntime()
+      const run = readRun(runPath(input.runId, runsBase)).run!
+      const artifact = run.checkpoints.at(-1)!.artifacts[0]
+      const persisted = fs.readFileSync(artifact, 'utf8')
+      expect(persisted).toContain('Could not find gem rails')
+      expect(persisted).not.toContain('password')
+      expect(persisted.match(/Could not find gem rails/g)).toHaveLength(2)
+    } finally {
+      written.mockRestore()
+    }
+  })
+
+  it('preserves shutdown when optional library preparation returns a failure', async () => {
+    const controller = new AbortController()
+    const prepareRepository = vi.fn()
+    const lifecycle = await provider(temporaryDirectory(), {prepareRepository,
+      provisionTools: async () => { controller.abort(); return {status: 'installed', detail: '', libraries: {status: 'failed', detail: 'cancelled'}} },
+    }).prepare(input)
+    await expect(lifecycle.beforeRuntime(controller.signal)).rejects.toThrow('cancelled')
+    expect(prepareRepository).not.toHaveBeenCalled()
+  })
+
   it('preserves legacy startup when no setup is declared', async () => {
     const prepareRepository = vi.fn()
     const lifecycle = await provider(temporaryDirectory(), {prepareRepository,
@@ -169,7 +228,7 @@ describe('persistent ticket cycle', () => {
 
     await lifecycle.beforeRuntime()
 
-    expect(provisionTools).toHaveBeenCalledWith(workspace.repoPath, CONFIRMED_BASE)
+    expect(provisionTools).toHaveBeenCalledWith(workspace.repoPath, CONFIRMED_BASE, undefined, workspace.worktreePath)
   })
 
   it('the automatic policy accepts only the trusted gate and rejects a no-op in the worktree', () => {
@@ -2330,7 +2389,7 @@ describe('the trusted base commit of a run (CYAU-311)', () => {
       .toEqual({outcome: 'complete', runStatus: 'success', errorCode: null})
 
     expect(prepareWorkspace).toHaveBeenCalledWith(expect.objectContaining({pinnedBase: CONFIRMED_BASE}))
-    expect(provisionTools.mock.calls).toEqual([[workspace.repoPath, CONFIRMED_BASE], [workspace.repoPath, CONFIRMED_BASE]])
+    expect(provisionTools.mock.calls).toEqual([[workspace.repoPath, CONFIRMED_BASE, undefined, workspace.worktreePath], [workspace.repoPath, CONFIRMED_BASE, undefined, workspace.worktreePath]])
     expect(resolveReviewDiff.mock.calls.length).toBeGreaterThan(0)
     for (const [base] of resolveReviewDiff.mock.calls as unknown as Array<[string]>) expect(base).toBe(CONFIRMED_BASE)
     for (const [request] of executeReview.mock.calls as unknown as Array<[{base: string}]>) expect(request.base).toBe(CONFIRMED_BASE)
@@ -2349,7 +2408,7 @@ describe('the trusted base commit of a run (CYAU-311)', () => {
     const resumed = await provider(runsBase, {prepareWorkspace: vi.fn(mute), provisionTools}).prepare(input)
     await resumed.beforeRuntime()
 
-    expect(provisionTools).toHaveBeenCalledWith(workspace.repoPath, KEPT)
+    expect(provisionTools).toHaveBeenCalledWith(workspace.repoPath, KEPT, undefined, workspace.worktreePath)
     expect(readRun(file(runsBase)).run?.trusted_base).toBe(KEPT)
   })
 
@@ -2430,7 +2489,7 @@ describe('the trusted base commit of a run (CYAU-311)', () => {
     await lifecycle.beforeRuntime()
 
     expect(prepareWorkspace).toHaveBeenCalledWith(expect.objectContaining({pinnedBase: null}))
-    expect(provisionTools).toHaveBeenCalledWith(workspace.repoPath, KEPT)
+    expect(provisionTools).toHaveBeenCalledWith(workspace.repoPath, KEPT, undefined, workspace.worktreePath)
     expect(readRun(file(runsBase)).run?.trusted_base).toBe(KEPT)
   })
 

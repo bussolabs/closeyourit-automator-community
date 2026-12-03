@@ -55,7 +55,8 @@ import {
   type TicketPreflightProbe,
 } from '../src/lib/ticket-preflight'
 
-vi.mock('node:child_process', () => ({spawnSync: vi.fn()}))
+// CYAU-355 — repo-tools reads `spawn` while loading (its process-group runner): the fake must expose it too.
+vi.mock('node:child_process', () => ({spawnSync: vi.fn(), spawn: vi.fn()}))
 
 // CYAU-155: the preflight now keeps a DURABLE per-ticket counter. The state dir must be isolated — otherwise the tests
 // would write into the machine's real one and, worse, the count would survive between one test and the next,

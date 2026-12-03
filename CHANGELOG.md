@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.70.1] - 2026-12-03
+
+### Fixed
+
+- **I progetti Ruby trovano la loro versione di Ruby e le loro librerie.** Prima di avvii e riprese la macchina prepara Ruby e gemme dal commit principale fissato, senza modificare il lockfile. Un errore delle gemme viene annotato e non blocca la sessione. La lettura di `.ruby-version` è abilitata in automatico. (CYAU-355)
+
 ## [0.70.0] - 2026-12-03
 
 ### Security

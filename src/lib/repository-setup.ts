@@ -7,6 +7,7 @@ import {buildLimits} from './emulator-test'
 import {stateDir} from './paths'
 import {createStrongContainmentBackend, type StrongContainmentBackend} from './process-containment'
 import {type RepositorySetup} from './quality-gate'
+import {RUBY_VERSION_FILE_ENV, TOOL_CONFIG_FILES} from './repo-tools'
 import {redactSecrets} from './secret-redaction'
 import {excludeSetupDirectories} from './workspace'
 
@@ -17,6 +18,8 @@ export interface RepositorySetupInput {
   trustedBase: string
   setup: RepositorySetup
   directories: string[]
+  /** Set only after this launch restored Ruby outputs from the trusted cache. */
+  rubyLibrariesPrepared?: boolean
   signal?: AbortSignal
 }
 
@@ -36,7 +39,6 @@ function git(cwd: string, args: string[]): string {
 }
 
 const hash = (text: string): string => createHash('sha256').update(text).digest('hex')
-const TOOL_FILES = ['mise.toml', '.mise.toml', '.tool-versions']
 const LOCK_FILES = ['pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'Gemfile.lock', 'pubspec.lock', 'Cargo.lock', 'uv.lock', 'poetry.lock', 'composer.lock', 'go.sum']
 
 /** A deliberately conservative proof: all tracked inputs must match, including scripts and local dependencies.
@@ -75,7 +77,8 @@ export function compatibleSetup(input: RepositorySetupInput): boolean {
   if (git(input.cwd, ['ls-files', '--others', '--exclude-standard']).trim()) return false
   // Ignored files outside declared dependency outputs may also influence scripts.
   const ignored = git(input.cwd, ['ls-files', '--others', '--ignored', '--exclude-standard']).trim().split('\n').filter(Boolean)
-  return ignored.every((file) => input.directories.some((dir) => file.startsWith(`${dir}/`)))
+  return ignored.every((file) => input.directories.some((dir) => file.startsWith(`${dir}/`)) ||
+    (input.rubyLibrariesPrepared === true && file.startsWith('.bundle/')))
 }
 
 function assertDirectory(root: string, relative: string, required = false): void {
@@ -131,6 +134,7 @@ export function setupSandboxArgs(cwd: string, scratch: string, script: string, n
     '--setenv', 'PATH', [...tools, '/usr/bin', '/bin'].join(':'),
     '--setenv', 'HOME', scratch, '--setenv', 'TMPDIR', '/tmp',
     '--setenv', 'CI', 'true', '--setenv', 'LANG', 'C.UTF-8',
+    '--setenv', 'MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS', 'ruby',
     '--', '/bin/sh', '-c', script,
   ]
 }
@@ -139,7 +143,7 @@ export function setupSandboxArgs(cwd: string, scratch: string, script: string, n
 function toolPaths(input: RepositorySetupInput, scratch: string): string[] {
   const names = git(input.repoPath, ['ls-tree', '--name-only', input.trustedBase]).trim().split('\n')
   let hasTools = false
-  for (const file of TOOL_FILES) {
+  for (const file of TOOL_CONFIG_FILES) {
     if (!names.includes(file)) continue
     fs.writeFileSync(path.join(scratch, file), git(input.repoPath, ['show', `${input.trustedBase}:${file}`]))
     hasTools = true
@@ -147,7 +151,7 @@ function toolPaths(input: RepositorySetupInput, scratch: string): string[] {
   if (!hasTools) return []
   const result = spawnSync('mise', ['env', '--json'], {
     cwd: scratch, encoding: 'utf8', timeout: 30_000,
-    env: {PATH: process.env.PATH, HOME: os.homedir(), MISE_TRUSTED_CONFIG_PATHS: scratch, MISE_YES: '1'},
+    env: {PATH: process.env.PATH, HOME: os.homedir(), ...RUBY_VERSION_FILE_ENV, MISE_TRUSTED_CONFIG_PATHS: scratch, MISE_YES: '1'},
   })
   if (result.status !== 0) throw new RepositorySetupError('installation', 'Cannot resolve trusted installed tools')
   const env = JSON.parse(result.stdout) as {PATH?: string}
@@ -356,6 +360,81 @@ export async function prepareRepository(input: RepositorySetupInput, options: Se
   } catch (error) {
     if (error instanceof RepositorySetupError) throw error
     throw new RepositorySetupError('failed', error instanceof Error ? error.message : String(error))
+  } finally {
+    fs.rmSync(scratch, {recursive: true, force: true})
+  }
+}
+
+/** Optional Ruby provisioning never executes ticket code or publishes ticket-side dependencies.
+ * The cache is host-owned; only private copies of .bundle enter a session or an offline gate. */
+export async function prepareRubyLibraries(
+  repoPath: string, trustedBase: string, cwd: string, signal?: AbortSignal, options: SetupOptions = {},
+): Promise<void> {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(trustedBase)) throw new RepositorySetupError('read', 'A pinned commit is required')
+  const directories = ['.bundle']
+  const input: RepositorySetupInput = {
+    repository: repoPath, repoPath, cwd, trustedBase, signal, directories,
+    setup: {
+      // Ignore even trusted local Bundler settings: no credentials or alternate destination are inherited.
+      run: 'BUNDLE_IGNORE_CONFIG=1 BUNDLE_PATH=.bundle/gems BUNDLE_FROZEN=true bundle install',
+      network: true, timeout: 600,
+    },
+  }
+  const root = options.root ?? path.join(stateDir(), 'ruby-libraries')
+  fs.mkdirSync(root, {recursive: true, mode: 0o700})
+  const scratch = fs.mkdtempSync(path.join(root, 'attempt-'))
+  const run: NonNullable<SetupOptions['run']> = options.run ?? ((entry, home, tools) => executeSetup(entry, home, tools, options.backend ?? createStrongContainmentBackend()))
+  try {
+    assertDirectory(cwd, '.bundle')
+    if (git(cwd, ['ls-files', '--', '.bundle']).trim() || git(repoPath, ['ls-tree', trustedBase, '--', '.bundle']).trim()) {
+      throw new RepositorySetupError('configuration', 'Managed .bundle directory contains tracked source')
+    }
+    excludeSetupDirectories(repoPath, directories)
+    const tools = (options.resolveTools ?? toolPaths)(input, scratch)
+    const key = hash(JSON.stringify({repository: repoPath, base: trustedBase, setup: input.setup, tools: toolsDigest(tools)}))
+    await withCacheLock(path.join(root, `${key}.lock`), signal, async () => {
+      const cache = path.join(root, key)
+      let complete = false
+      try { complete = fs.readFileSync(path.join(cache, 'complete'), 'utf8') === `${key}:${cacheDigest(cache, directories)}` } catch { /* Rebuild. */ }
+      if (!complete) {
+        fs.rmSync(cache, {recursive: true, force: true})
+        // The full pinned tree includes gemspecs and path dependencies. No checkout hooks or filters run.
+        if (git(repoPath, ['ls-tree', '-r', trustedBase]).split('\n').some((line) => line.startsWith('160000 '))) {
+          throw new RepositorySetupError('read', 'Ruby provisioning cannot materialize submodules')
+        }
+        const build = path.join(scratch, 'source')
+        fs.mkdirSync(build)
+        const archive = path.join(scratch, 'source.tar')
+        git(repoPath, ['archive', '--format=tar', `--output=${archive}`, trustedBase])
+        if (spawnSync('/usr/bin/tar', ['-xf', archive, '-C', build], {timeout: 30_000}).status !== 0) {
+          throw new RepositorySetupError('read', 'Cannot materialize trusted Ruby source')
+        }
+        for (const file of ['Gemfile', 'Gemfile.lock']) {
+          if (!fs.lstatSync(path.join(build, file)).isFile()) throw new RepositorySetupError('read', 'Ruby manifests must be regular files')
+        }
+        const lock = fs.readFileSync(path.join(build, 'Gemfile.lock'))
+        await run({...input, cwd: build}, scratch, tools)
+        if (!fs.lstatSync(path.join(build, 'Gemfile.lock')).isFile() || !fs.readFileSync(path.join(build, 'Gemfile.lock')).equals(lock)) {
+          throw new RepositorySetupError('installation', 'Ruby installation changed the frozen lockfile')
+        }
+        assertDirectory(build, '.bundle', true)
+        // Replace any install-generated config or symlink without following it. Relative paths survive copying
+        // into worktrees and the gate's HOME=/tmp, without exposing the host cache or needing inherited env.
+        const config = path.join(build, '.bundle/config')
+        fs.rmSync(config, {recursive: true, force: true})
+        fs.writeFileSync(config, '---\nBUNDLE_PATH: ".bundle/gems"\n')
+        const staged = path.join(scratch, 'cache')
+        fs.mkdirSync(staged)
+        copySetupDirectory(path.join(build, '.bundle'), path.join(staged, '.bundle'))
+        if (signal?.aborted) throw new RepositorySetupError('cancelled', 'Preparation cancelled')
+        fs.writeFileSync(path.join(staged, 'complete'), `${key}:${cacheDigest(staged, directories)}`)
+        fs.renameSync(staged, cache)
+      }
+      if (signal?.aborted) throw new RepositorySetupError('cancelled', 'Preparation cancelled')
+      assertDirectory(cwd, '.bundle')
+      fs.rmSync(path.join(cwd, '.bundle'), {recursive: true, force: true})
+      copySetupDirectory(path.join(cache, '.bundle'), path.join(cwd, '.bundle'))
+    })
   } finally {
     fs.rmSync(scratch, {recursive: true, force: true})
   }

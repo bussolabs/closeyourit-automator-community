@@ -3,6 +3,7 @@ import * as fs from 'node:fs'
 import {parse} from 'yaml'
 import {z, type ZodError} from 'zod'
 import {AutomatorError, ErrorCodes} from '../errors/error-codes'
+import {RUBY_VERSION_FILE_ENV} from './repo-tools'
 import {redactSecrets} from './secret-redaction'
 
 // Quality gates configurable per repository (CYAU-23). Every repository DECLARES the repeatable checks that
@@ -426,7 +427,8 @@ export function defaultCheckRunner(ctx: CheckRunContext): RunCheck {
   const spawnFn = ctx.spawn ?? (nodeSpawn as unknown as GateSpawnFn)
   const clock = ctx.clock ?? Date.now
   const killFn = ctx.kill ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal))
-  const env: NodeJS.ProcessEnv = {...process.env, ...ctx.env}
+  // CYAU-355 — the checks use the same mise as the session: they read `.ruby-version` too.
+  const env: NodeJS.ProcessEnv = {...process.env, ...ctx.env, ...RUBY_VERSION_FILE_ENV}
 
   return (planned) =>
     new Promise<CheckOutcome>((resolve) => {

@@ -1,7 +1,8 @@
-import {execFile} from 'node:child_process'
+import {spawn} from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import {redactSecrets} from './secret-redaction'
 
 /**
  * Installs the tools a repository pins in its mise config before an agent session (CYAU-250).
@@ -12,9 +13,21 @@ import path from 'node:path'
  * it and have the daemon install a plugin of its choice outside the sandbox.
  */
 
-const CONFIG_FILES = ['mise.toml', '.mise.toml', '.tool-versions'] as const
+export const TOOL_CONFIG_FILES = ['mise.toml', '.mise.toml', '.tool-versions', '.ruby-version'] as const
+/**
+ * CYAU-355 — mise ignores `.ruby-version` unless told to read it: without this every Ruby command in a session
+ * answered "no version set". Same value as the one set by hand on two machines on 27/11; every session, quality
+ * check and tool lookup receives it from here.
+ */
+export const RUBY_VERSION_FILE_ENV = {MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS: 'ruby'} as const
+const LIBRARY_FILES = ['Gemfile', 'Gemfile.lock'] as const
 const GIT_TIMEOUT_MS = 30_000
 const INSTALL_TIMEOUT_MS = 5 * 60_000
+/** mise builds Ruby from source: minutes of compilation that the generic limit would cut short (CYAU-355). */
+export const RUBY_INSTALL_TIMEOUT_MS = 45 * 60_000
+const DECLARES_RUBY = /^\s*"?ruby"?\s*(?:=|\s)/m
+const KILL_GRACE_MS = 5_000
+const MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 
 export interface ToolsExecResult {
   code: number
@@ -28,46 +41,125 @@ export type ToolsExec = (
   options: {cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal},
 ) => Promise<ToolsExecResult>
 
-export interface ToolsOutcome {
-  status: 'installed' | 'none' | 'failed'
+export interface LibrariesOutcome {
+  status: 'installed' | 'failed'
   detail: string
 }
 
-const defaultExec: ToolsExec = (cmd, args, options) => new Promise((resolve) => {
-  execFile(cmd, args, {
-    cwd: options.cwd, env: options.env, timeout: options.timeoutMs, signal: options.signal, maxBuffer: 4 * 1024 * 1024,
-  }, (error, stdout, stderr) => {
-    const code = error ? (typeof error.code === 'number' ? error.code : 1) : 0
-    resolve({code, stdout: String(stdout), stderr: String(stderr || (error && !stderr ? error.message : ''))})
-  })
+export interface ToolsOutcome {
+  status: 'installed' | 'none' | 'failed'
+  detail: string
+  /** Kept apart from `status`: a library install that fails never counts as a missing tool (CYAU-355). */
+  libraries?: LibrariesOutcome
+}
+
+/**
+ * Runs the command as the leader of a new process group, so the time limit reaches what it started too: bundler and
+ * the compilers of native gems would otherwise outlive a SIGTERM sent to `mise` alone. SIGTERM to the group, then
+ * SIGKILL after a grace, even when the leader already exited.
+ */
+export function createProcessGroupExec(dependencies = {spawn, kill: process.kill.bind(process)}): ToolsExec {
+  return (cmd, args, options) => new Promise((resolve) => {
+  const child = dependencies.spawn(cmd, args, {cwd: options.cwd, env: options.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true})
+  const out: Buffer[] = []
+  const err: Buffer[] = []
+  let size = 0
+  const collect = (into: Buffer[]) => (chunk: Buffer) => {
+    const remaining = MAX_OUTPUT_BYTES - size
+    if (remaining > 0) into.push(chunk.subarray(0, remaining))
+    size += chunk.length
+    if (size > MAX_OUTPUT_BYTES) stop(`${cmd} output exceeded ${MAX_OUTPUT_BYTES} bytes`)
+  }
+  child.stdout?.on('data', collect(out))
+  child.stderr?.on('data', collect(err))
+  let stopped: string | undefined
+  const killGroup = (signal: NodeJS.Signals) => {
+    try { if (child.pid) dependencies.kill(-child.pid, signal) } catch { /* Already gone. */ }
+  }
+  const stop = (reason: string) => {
+    if (stopped) return
+    stopped = reason
+    killGroup('SIGTERM')
+    setTimeout(() => killGroup('SIGKILL'), KILL_GRACE_MS).unref()
+  }
+  const timer = setTimeout(() => stop(`${cmd} timed out after ${options.timeoutMs} ms`), options.timeoutMs)
+  const onAbort = () => stop(`${cmd} aborted`)
+  options.signal?.addEventListener('abort', onAbort, {once: true})
+  if (options.signal?.aborted) onAbort()
+  let settled = false
+  const finish = (code: number, error: string) => {
+    if (settled) return
+    settled = true
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onAbort)
+    const stderr = Buffer.concat(err).toString()
+    resolve({
+      code: stopped ? 1 : code,
+      stdout: Buffer.concat(out).toString(),
+      stderr: stopped ? `${stderr}\n${stopped}`.trim() : stderr || error,
+    })
+  }
+  child.on('error', (error) => finish(1, error.message))
+  child.on('close', (code) => finish(code ?? 1, code === null ? `${cmd} killed` : ''))
 })
+}
+
+export const execInProcessGroup = createProcessGroupExec()
+
+const defaultExec = execInProcessGroup
+
+const failure = (result: ToolsExecResult, command: string): string =>
+  result.stderr.trim().slice(-500) || `${command} exited ${result.code}`
+
+/** Only detection happens here; all project code runs under the repository setup containment. */
+async function provisionLibraries(
+  exec: ToolsExec, repoPath: string, ref: string, cwd: string, signal?: AbortSignal,
+  prepare?: (repoPath: string, ref: string, cwd: string, signal?: AbortSignal) => Promise<void>,
+): Promise<LibrariesOutcome | undefined> {
+  for (const file of LIBRARY_FILES) {
+    const shown = await exec('git', ['-C', repoPath, 'show', `${ref}:${file}`], {timeoutMs: GIT_TIMEOUT_MS, signal})
+    if (shown.code !== 0) return undefined
+  }
+  await (prepare ?? (await import('./repository-setup')).prepareRubyLibraries)(repoPath, ref, cwd, signal)
+  return {status: 'installed', detail: `gems from ${ref} installed`}
+}
 
 /** Never throws: a tool that cannot be installed shows up in the session, not as a lost run. */
 export async function provisionRepoTools(
   repoPath: string,
   ref: string,
-  options: {exec?: ToolsExec; signal?: AbortSignal} = {},
+  options: {exec?: ToolsExec; signal?: AbortSignal; cwd?: string; prepareLibraries?: Parameters<typeof provisionLibraries>[5]} = {},
 ): Promise<ToolsOutcome> {
   const exec = options.exec ?? defaultExec
   const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'closeyourit-tools-'))
   try {
     let found = 0
-    for (const file of CONFIG_FILES) {
+    let ruby = false
+    for (const file of TOOL_CONFIG_FILES) {
       const shown = await exec('git', ['-C', repoPath, 'show', `${ref}:${file}`], {timeoutMs: GIT_TIMEOUT_MS, signal: options.signal})
       if (shown.code !== 0) continue
       fs.writeFileSync(path.join(copy, file), shown.stdout)
       found += 1
+      ruby ||= file === '.ruby-version' || DECLARES_RUBY.test(shown.stdout)
     }
-    if (found === 0) return {status: 'none', detail: `no mise config on ${ref}`}
-
-    const install = await exec('mise', ['install'], {
-      cwd: copy,
-      env: {...process.env, MISE_TRUSTED_CONFIG_PATHS: copy, MISE_YES: '1'},
-      timeoutMs: INSTALL_TIMEOUT_MS,
-      signal: options.signal,
-    })
-    if (install.code !== 0) return {status: 'failed', detail: install.stderr.trim().slice(-500) || `mise install exited ${install.code}`}
-    return {status: 'installed', detail: `tools from ${ref} installed`}
+    let tools: ToolsOutcome = {status: 'none', detail: `no mise config on ${ref}`}
+    if (found > 0) {
+      const install = await exec('mise', ['install'], {
+        cwd: copy,
+        env: {...process.env, ...RUBY_VERSION_FILE_ENV, MISE_TRUSTED_CONFIG_PATHS: copy, MISE_YES: '1'},
+        timeoutMs: ruby ? RUBY_INSTALL_TIMEOUT_MS : INSTALL_TIMEOUT_MS,
+        signal: options.signal,
+      })
+      if (install.code !== 0) return {status: 'failed', detail: failure(install, 'mise install')}
+      tools = {status: 'installed', detail: `tools from ${ref} installed`}
+    }
+    let libraries: LibrariesOutcome | undefined
+    try {
+      if (found > 0) libraries = await provisionLibraries(exec, repoPath, ref, options.cwd ?? repoPath, options.signal, options.prepareLibraries)
+    } catch (error) {
+      libraries = {status: 'failed', detail: redactSecrets(error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ').slice(0, 400)}
+    }
+    return libraries ? {...tools, libraries} : tools
   } catch (error) {
     return {status: 'failed', detail: error instanceof Error ? error.message : String(error)}
   } finally {

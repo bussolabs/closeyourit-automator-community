@@ -1,5 +1,6 @@
 import {type AgentRunResult} from './agent-result'
 import {spawnSync} from 'node:child_process'
+import * as fs from 'node:fs'
 import {GATE_BUSY_LABEL, withBusyMarker} from './busy-marker'
 import {defaultCheckpointGit, deriveCheckpoint, type CheckpointGit} from './checkpoint'
 import {type RunResult} from './executor'
@@ -277,7 +278,7 @@ export interface TicketCycleOptions {
   prepareWorkspace?: (input: PrepareInput) => PrepareResult
   inspectWorkspace?: (input: PrepareInput) => PrepareResult
   /** CYAU-250 — installs the base ref's pinned tools outside the sandbox; never throws. */
-  provisionTools?: (repoPath: string, ref: string, signal?: AbortSignal) => Promise<ToolsOutcome>
+  provisionTools?: (repoPath: string, ref: string, signal?: AbortSignal, cwd?: string) => Promise<ToolsOutcome>
   prepareRepository?: (input: RepositorySetupInput) => Promise<void>
   checkpointGit?: CheckpointGit
   cycleLimit?: number
@@ -550,7 +551,7 @@ function snapshotIdentity(snapshot: ResolvedReviewDiff) {
 export function makeTicketCycleProvider(options: TicketCycleOptions = {}): TicketCycleProvider {
   const prepare = options.prepareWorkspace ?? prepareWorkspace
   const inspect = options.inspectWorkspace ?? inspectWorkspace
-  const provisionTools = options.provisionTools ?? ((repoPath: string, ref: string, signal?: AbortSignal) => provisionRepoTools(repoPath, ref, {signal}))
+  const provisionTools = options.provisionTools ?? ((repoPath: string, ref: string, signal?: AbortSignal, cwd?: string) => provisionRepoTools(repoPath, ref, {signal, cwd}))
   const git = options.checkpointGit ?? defaultCheckpointGit()
   const now = options.now ?? (() => new Date())
   const reviewTimeoutMs = options.reviewTimeoutMs ?? 15 * 60_000
@@ -1391,15 +1392,33 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
             throw new Error(`run ${input.runId} non avviabile dalla fase ${phase ?? '∅'}`)
           }
           if (signal?.aborted) throw new RepositorySetupError('cancelled', 'Preparation cancelled')
-          const tools = await (signal ? provisionTools(prepared.repoPath, trustedBase, signal) : provisionTools(prepared.repoPath, trustedBase))
+          const tools = await provisionTools(prepared.repoPath, trustedBase, signal, prepared.worktreePath)
+          if (signal?.aborted) throw new RepositorySetupError('cancelled', 'Preparation cancelled')
+          // CYAU-355 — gems that cannot be installed are noted and the session starts anyway: never a missing tool.
+          const preparationArtifacts: string[] = []
+          if (tools.libraries?.status === 'failed') {
+            const detail = redactSecrets(tools.libraries.detail).replace(/\s+/g, ' ').slice(0, 400)
+            const diagnostic = `${input.ticket}: project libraries could not be installed from ${trustedBase}: ${detail}\n`
+            process.stderr.write(diagnostic)
+            const artifact = `${file}.ruby-libraries.log`
+            try {
+              fs.appendFileSync(artifact, diagnostic, {mode: 0o600})
+              preparationArtifacts.push(artifact)
+            } catch {
+              process.stderr.write(`${input.ticket}: could not persist library preparation diagnostic\n`)
+            }
+          }
+          // Both paths run, always in this order: the optional gems above, then the project's own setup, which stays
+          // binding and sees `.bundle` already in place. The project setup never replaces the gems, nor the reverse.
           if (trustedGate?.setup) {
             if (tools.status === 'failed') throw new RepositorySetupError('installation', tools.detail)
             await (options.prepareRepository ?? prepareRepository)({
               repository: input.repository, repoPath: prepared.repoPath, cwd: prepared.worktreePath,
               trustedBase, setup: trustedGate.setup, directories: trustedGate.shared_directories ?? [], signal,
+              rubyLibrariesPrepared: tools.libraries?.status === 'installed',
             })
           }
-          move('implementing', prepared)
+          move('implementing', prepared, undefined, undefined, undefined, preparationArtifacts, preparationArtifacts.length > 0)
         },
         async afterRuntime(raw, result, signal) {
           if (raw.status !== 'success' || result.outcome !== 'success') {

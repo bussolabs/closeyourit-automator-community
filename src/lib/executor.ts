@@ -20,6 +20,7 @@ import {ErrorCodes} from '../errors/error-codes'
 import {codexHomeDir, guardrailsSettingsPath} from './paths'
 import {activeManagedGuardrailPaths} from './managed-service'
 import {redactSecrets, redactSecretsAtTruncation} from './secret-redaction'
+import {RUBY_VERSION_FILE_ENV} from './repo-tools'
 import {CYI_AUTH_ENV, GITHUB_TOKEN_ENV, isManagedSecretEnv, type SecretCapabilities} from './env-capabilities'
 import {sharedVmContainmentBackend, vmContainmentInstalled} from './vm-containment'
 import {claudeAuthEnv} from './org-claude-credential'
@@ -801,6 +802,8 @@ export async function runAction(name: string, action: Action, ctx: RunContext): 
   // to. Without this line `cyi` — which is a Node CLI — fails with `fetch failed` although closeyour.it
   // is allowed, and the skills cannot even read the ticket they must work on.
   env.NODE_USE_ENV_PROXY = '1'
+  // CYAU-355 — mise reads the project's `.ruby-version` on every machine, not only where it was set by hand.
+  Object.assign(env, RUBY_VERSION_FILE_ENV)
   for (const key of DANGEROUS_ENV) env[key] = ''
   // Also covers unlisted platform-specific loader variants that were already present in the merge.
   for (const key of Object.keys(env)) {

@@ -58,6 +58,8 @@ function withGlobalFlag(regex: RegExp): RegExp {
 }
 
 const RUNTIME_SECRET_PATTERNS: readonly RegExp[] = [
+  // Bundler may report an authenticated source URL in an installation error.
+  /\bhttps?:\/\/[^\s/@]+(?::[^\s/@]*)?@/gi,
   agentHostTokenRegex('g'),
   closeYourItTokenRegex(6, 'g'),
   // CYAU-248: GitHub installation tokens now carry `.` and `-`; stopping at the dot left most of one in the log.

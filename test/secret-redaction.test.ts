@@ -3,6 +3,11 @@ import {MANAGED_SECRET_ENV} from '../src/lib/env-capabilities'
 import {createStreamingSecretRedactor, redactSecrets} from '../src/lib/secret-redaction'
 
 describe('redactSecrets', () => {
+  it('removes credentials from authenticated source URLs in installation errors', () => {
+    expect(redactSecrets('Could not fetch https://user:password@example.invalid/gems')).toBe('Could not fetch [REDACTED]example.invalid/gems')
+    expect(redactSecrets('https://opaque-token@example.invalid/gems')).toBe('[REDACTED]example.invalid/gems')
+    expect(redactSecrets('https://example.invalid/gems')).toBe('https://example.invalid/gems')
+  })
   // CYAU-266 — an empty NAME= in an example file took the next line as its value: the diff looked like it held a
   // secret and the review refused it, though no value was there.
   it('does not take the next line as the value of an empty managed variable', () => {

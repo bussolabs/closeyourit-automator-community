@@ -473,4 +473,16 @@ describe('quality-gate — defaultCheckRunner (spawn in process group + timeout 
     expect(JSON.stringify(outcome)).not.toContain('topsecret')
     expect(Object.keys(outcome).sort()).toEqual(['durationMs', 'exitCode', 'status'])
   })
+
+  // CYAU-355 — the checks run through the same mise as the session: they read `.ruby-version` too.
+  it('gives every check the setting that reads the project Ruby version', async () => {
+    const {spawn, kill} = makeGateSpawn({code: 0})
+    const envs: NodeJS.ProcessEnv[] = []
+    const recording: GateSpawnFn = (cmd, args, opts) => {
+      envs.push(opts.env)
+      return spawn(cmd, args, opts)
+    }
+    await defaultCheckRunner({cwd: tmp, spawn: recording, kill, env: {OTHER: '1', MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS: 'node'}})(planned)
+    expect(envs[0]).toMatchObject({MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS: 'ruby', OTHER: '1'})
+  })
 })

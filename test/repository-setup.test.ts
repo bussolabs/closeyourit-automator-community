@@ -5,7 +5,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import {afterEach, describe, expect, it, vi} from 'vitest'
 import {QualityGateConfigSchema} from '../src/lib/quality-gate'
-import {compatibleSetup, copySetupDirectory, prepareRepository, setupSandboxArgs, withCacheLock, type RepositorySetupInput} from '../src/lib/repository-setup'
+import {compatibleSetup, copySetupDirectory, prepareRepository, prepareRubyLibraries, setupSandboxArgs, withCacheLock, type RepositorySetupInput} from '../src/lib/repository-setup'
 import {loadQualityGateAtRef} from '../src/lib/ticket-cycle'
 
 // Native ESM namespace exports are non-configurable. Provide mutable module
@@ -43,6 +43,164 @@ function fixture(): RepositorySetupInput {
     setup: {run: 'setup', network: false, timeout: 30}, directories: ['node_modules']}
 }
 const base = {version: 1, checks: [{stage: 'unit', run: 'test'}]}
+
+describe('trusted Ruby libraries', () => {
+  function rubyFixture() {
+    const input = fixture()
+    fs.writeFileSync(path.join(input.repoPath, '.ruby-version'), '3.3.6\n')
+    fs.writeFileSync(path.join(input.repoPath, 'Gemfile'), "gem 'local', path: 'local'\n")
+    fs.writeFileSync(path.join(input.repoPath, 'Gemfile.lock'), 'locked\n')
+    fs.mkdirSync(path.join(input.repoPath, 'local'))
+    fs.writeFileSync(path.join(input.repoPath, 'local/local.gemspec'), 'trusted local gem')
+    git(input.repoPath, 'add', '.')
+    git(input.repoPath, 'commit', '-m', 'Ruby fixture')
+    input.trustedBase = git(input.repoPath, 'rev-parse', 'HEAD')
+    return input
+  }
+  function installed(input: RepositorySetupInput) {
+    fs.mkdirSync(path.join(input.cwd, '.bundle/gems'), {recursive: true})
+    fs.writeFileSync(path.join(input.cwd, '.bundle/gems/library.rb'), 'trusted library')
+  }
+  it('reuses setup cache after Ruby provisioning without trusting arbitrary ignored files', async () => {
+    const input = rubyFixture()
+    const rubyOptions = {root: dir(), resolveTools: () => [], run: async (entry: RepositorySetupInput) => installed(entry)}
+    const run = vi.fn(async (entry: RepositorySetupInput) => {
+      fs.mkdirSync(path.join(entry.cwd, 'node_modules'), {recursive: true})
+      fs.writeFileSync(path.join(entry.cwd, 'node_modules/prepared'), 'prepared')
+    })
+    const options = {root: dir(), resolveTools: () => [], run}
+    for (let launch = 0; launch < 2; launch++) {
+      await prepareRubyLibraries(input.repoPath, input.trustedBase, input.cwd, undefined, rubyOptions)
+      expect(compatibleSetup(input)).toBe(false)
+      expect(compatibleSetup({...input, rubyLibrariesPrepared: true})).toBe(true)
+      await prepareRepository({...input, rubyLibrariesPrepared: true}, options)
+    }
+    expect(run.mock.calls.filter(([entry]) => entry.cwd !== input.cwd)).toHaveLength(1)
+    expect(run.mock.calls.filter(([entry]) => entry.cwd === input.cwd)).toHaveLength(2)
+    fs.appendFileSync(path.join(input.repoPath, '.git/info/exclude'), '\nother-output/\n')
+    fs.mkdirSync(path.join(input.cwd, 'other-output'))
+    fs.writeFileSync(path.join(input.cwd, 'other-output/file'), 'untrusted')
+    expect(compatibleSetup({...input, rubyLibrariesPrepared: true})).toBe(false)
+  })
+  it('uses the full pinned source, preserves the lock, and restores private copies on resume', async () => {
+    const input = rubyFixture()
+    const run = vi.fn(async (build: RepositorySetupInput) => {
+      expect(build.cwd).not.toBe(input.cwd)
+      expect(fs.readFileSync(path.join(build.cwd, 'local/local.gemspec'), 'utf8')).toBe('trusted local gem')
+      expect(fs.readFileSync(path.join(build.cwd, '.ruby-version'), 'utf8')).toBe('3.3.6\n')
+      expect(fs.readFileSync(path.join(build.cwd, 'Gemfile.lock'), 'utf8')).toBe('locked\n')
+      expect(build.setup.run).toContain('BUNDLE_FROZEN=true')
+      installed(build)
+    })
+    fs.writeFileSync(path.join(input.cwd, '.ruby-version'), '9.9.9')
+    fs.writeFileSync(path.join(input.cwd, 'Gemfile.lock'), 'ticket lock')
+    git(input.repoPath, 'add', '.')
+    git(input.repoPath, 'commit', '-m', 'Untrusted changes')
+    git(input.repoPath, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    const options = {root: dir(), run, resolveTools: () => []}
+    await prepareRubyLibraries(input.repoPath, input.trustedBase, input.cwd, undefined, options)
+    const gem = path.join(input.cwd, '.bundle/gems/library.rb')
+    fs.writeFileSync(gem, 'ticket changes')
+    await prepareRubyLibraries(input.repoPath, input.trustedBase, input.cwd, undefined, options)
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(fs.readFileSync(gem, 'utf8')).toBe('trusted library')
+    expect(fs.readFileSync(path.join(input.cwd, 'Gemfile.lock'), 'utf8')).toBe('ticket lock')
+    expect(fs.readFileSync(path.join(input.cwd, '.bundle/config'), 'utf8')).toContain('BUNDLE_PATH: ".bundle/gems"')
+  })
+  it('serializes producers and never reuses a different pinned revision', async () => {
+    const input = rubyFixture()
+    const entered = barrier()
+    const release = barrier()
+    const run = vi.fn(async (build: RepositorySetupInput) => { entered.resolve(); await release.promise; installed(build) })
+    const options = {root: dir(), run, resolveTools: () => []}
+    const first = prepareRubyLibraries(input.repoPath, input.trustedBase, input.cwd, undefined, options)
+    await entered.promise
+    const second = prepareRubyLibraries(input.repoPath, input.trustedBase, input.cwd, undefined, options)
+    release.resolve()
+    await Promise.all([first, second])
+    expect(run).toHaveBeenCalledTimes(1)
+    fs.writeFileSync(path.join(input.cwd, '.ruby-version'), '3.4.0')
+    git(input.cwd, 'add', '.ruby-version')
+    git(input.cwd, 'commit', '-m', 'Different Ruby')
+    await prepareRubyLibraries(input.repoPath, git(input.cwd, 'rev-parse', 'HEAD'), input.cwd, undefined, options)
+    expect(run).toHaveBeenCalledTimes(2)
+  })
+  it('does not publish failed, cancelled, or lock-mutating installations', async () => {
+    const input = rubyFixture()
+    const root = dir()
+    const options = {root, resolveTools: () => []}
+    await expect(prepareRubyLibraries(input.repoPath, input.trustedBase, input.cwd, undefined,
+      {...options, run: async () => { throw new Error('download failed') }})).rejects.toThrow('download failed')
+    await expect(prepareRubyLibraries(input.repoPath, input.trustedBase, input.cwd, undefined,
+      {...options, run: async (build) => { fs.writeFileSync(path.join(build.cwd, 'Gemfile.lock'), 'changed') }})).rejects.toThrow('frozen lockfile')
+    const controller = new AbortController()
+    await expect(prepareRubyLibraries(input.repoPath, input.trustedBase, input.cwd, controller.signal,
+      {...options, run: async (build) => { installed(build); controller.abort() }})).rejects.toThrow('cancelled')
+    expect(fs.existsSync(path.join(input.cwd, '.bundle'))).toBe(false)
+    expect(fs.readdirSync(root).every((name) => name.endsWith('.lock'))).toBe(true)
+  })
+  it('refuses a ticket symlink and fails closed without strong containment', async () => {
+    const input = rubyFixture()
+    const options = {root: dir(), resolveTools: () => [], backend: {available: async () => ({available: false, reason: 'test'}), prepare: vi.fn()} }
+    await expect(prepareRubyLibraries(input.repoPath, input.trustedBase, input.cwd, undefined, options)).rejects.toThrow('Strong containment')
+    fs.symlinkSync(dir(), path.join(input.cwd, '.bundle'))
+    await expect(prepareRubyLibraries(input.repoPath, input.trustedBase, input.cwd, undefined, options)).rejects.toThrow('private directory')
+    expect(options.backend.prepare).not.toHaveBeenCalled()
+  })
+  it('exposes no host home, cache, sockets or tokens and explicitly sets Ruby in the isolated environment', () => {
+    const args = setupSandboxArgs('/source', '/scratch', 'bundle install', true, ['/runtime/bin'])
+    expect(args).toContain('--clearenv')
+    expect(args.join(' ')).toContain('--setenv HOME /scratch')
+    expect(args.join(' ')).toContain('--setenv MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS ruby')
+    expect(args.join(' ')).toContain('--ro-bind /runtime /runtime')
+    expect(args).toContain('--share-net')
+    expect(args).not.toContain(os.homedir())
+    expect(args).not.toContain('/run')
+    expect(args).not.toContain('GH_TOKEN')
+  })
+  it('loads a prepared gem in an offline sandbox with an empty home', async (context) => {
+    const runtime = spawnSync('ruby', ['-rrbconfig', '-e', 'print RbConfig::CONFIG.fetch("bindir")'], {encoding: 'utf8', timeout: 5000})
+    if (runtime.status !== 0 || !fs.existsSync(path.join(runtime.stdout, 'bundle'))) {
+      context.skip('Ruby and Bundler are not installed for this integration test')
+      return
+    }
+    const tools = [runtime.stdout]
+    const input = fixture()
+    const home = dir()
+    const probe = spawnSync('/usr/bin/bwrap', setupSandboxArgs(input.cwd, home, 'true', false, tools), {timeout: 5000})
+    if (probe.status !== 0) {
+      context.skip('Bubblewrap namespaces are unavailable; isolation has not been attested')
+      return
+    }
+    fs.mkdirSync(path.join(input.cwd, 'lib'))
+    fs.mkdirSync(path.join(input.cwd, 'vendor/cache'), {recursive: true})
+    fs.writeFileSync(path.join(input.cwd, 'lib/offline_fixture.rb'), 'OFFLINE_FIXTURE = "prepared"\n')
+    fs.writeFileSync(path.join(input.cwd, 'offline_fixture.gemspec'),
+      'Gem::Specification.new { |s| s.name="offline_fixture"; s.version="1.0.0"; s.summary="fixture"; s.authors=["Test"]; s.files=["lib/offline_fixture.rb"] }\n')
+    const built = spawnSync(path.join(runtime.stdout, 'gem'), ['build', 'offline_fixture.gemspec', '--output', 'vendor/cache/offline_fixture-1.0.0.gem'],
+      {cwd: input.cwd, encoding: 'utf8', env: {...process.env, PATH: `${runtime.stdout}:/usr/bin:/bin`}, timeout: 30_000})
+    expect(built.status, built.stderr).toBe(0)
+    fs.writeFileSync(path.join(input.cwd, 'Gemfile'), "source 'https://rubygems.org'\ngem 'offline_fixture', '1.0.0'\n")
+    const lock = 'GEM\n  remote: https://rubygems.org/\n  specs:\n    offline_fixture (1.0.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  offline_fixture (= 1.0.0)\n'
+    fs.writeFileSync(path.join(input.cwd, 'Gemfile.lock'), lock)
+    git(input.cwd, 'add', '.')
+    git(input.cwd, 'commit', '-m', 'Offline gem fixture')
+    // Exercise the same sandbox builder without requiring a real systemd user manager in this test.
+    await prepareRubyLibraries(input.repoPath, git(input.cwd, 'rev-parse', 'HEAD'), input.cwd, undefined, {
+      root: dir(), resolveTools: () => tools,
+      run: async (entry, scratch) => {
+        const result = spawnSync('/usr/bin/bwrap', setupSandboxArgs(entry.cwd, scratch, `${entry.setup.run} --local`, false, tools), {encoding: 'utf8', timeout: 30_000})
+        expect(result.status, result.stderr).toBe(0)
+      },
+    })
+    // Remove the source copy: successful require must come from the installed private gem.
+    fs.rmSync(path.join(input.cwd, 'lib'), {recursive: true})
+    const check = spawnSync('/usr/bin/bwrap', setupSandboxArgs(input.cwd, dir(),
+      'bundle exec ruby -roffline_fixture -e \'abort unless OFFLINE_FIXTURE == "prepared"\'', false, tools), {encoding: 'utf8', timeout: 30_000})
+    expect(check.status, check.stderr).toBe(0)
+    expect(fs.readFileSync(path.join(input.cwd, 'Gemfile.lock'), 'utf8')).toBe(lock)
+  }, 60_000)
+})
 
 describe('repository preparation contract', () => {
   it('preserves legacy defaults and accepts optional preparation in both versions', () => {

@@ -306,6 +306,37 @@ Ogni comando supporta `--json`.
 
 ### Preparazione del progetto prima dell'agente
 
+Prima di ogni avvio e ripresa, gli strumenti dichiarati nel commit base fissato vengono installati
+da una copia fidata; è riconosciuto anche `.ruby-version`. L'ambiente delle sessioni, dei controlli
+e della preparazione abilita esplicitamente `MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=ruby`.
+Questo vincolo riguarda la **provenienza dell'installazione**: durante la sessione mise può leggere
+la versione modificata nel worktree, ma non può installarla nella propria directory in sola lettura.
+Se la configurazione fidata dichiara Ruby, `mise install` ha 45 minuti invece di 5, perché Ruby
+viene compilato dai sorgenti. Una modifica alle dipendenze del ticket non viene mai pubblicata nella cache fidata.
+
+Con configurazione strumenti, `Gemfile` e `Gemfile.lock`, le gemme vengono preparate da un export
+completo del commit fissato, incluse gemspec e dipendenze locali. Bundler gira con lock congelato e
+configurazione ignorata, in bubblewrap e scope systemd, per al massimo dieci minuti; non eredita
+credenziali, proxy o configurazioni della home. Sono visibili soltanto sorgenti esportati, scratch,
+file di sistema consentiti e runtime in sola lettura. La rete dell'host è condivisa durante questa
+installazione per scaricare le gemme (non c'è una lista di domini); nei controlli resta chiusa.
+Annullamento e timeout terminano e verificano tutti i processi prima della pulizia.
+Gli errori facoltativi delle gemme sono ripuliti e salvati accanto al run in un file
+`.ruby-libraries.log`, collegato al checkpoint anche nelle riprese. Un errore di scrittura
+del registro resta diagnostico e non blocca l'avvio. Dopo una preparazione Ruby riuscita,
+la directory gestita `.bundle` non impedisce il riuso della cache del setup obbligatorio.
+
+La cache persistente è in `<stateDir>/ruby-libraries`, separata per repository, commit e impronta
+degli strumenti e serializzata con flock. Non viene montata nei processi del progetto. Ogni avvio
+ripristina inode privati in `.bundle/gems`, con `.bundle/config` relativo: Bundler li ritrova anche
+nel gate isolato con home vuota, senza ereditare variabili. `.bundle` è un output gestito, escluso
+dai commit; una `.bundle` tracciata o collegata simbolicamente fa fallire la preparazione facoltativa.
+Submodule e dipendenze esterne all'export non vengono recuperati dal worktree. La cache non ha
+pulizia automatica. Un errore delle gemme viene ripulito e annotato, ma lascia partire la sessione;
+un arresto richiesto resta invece un arresto. I requisiti del setup obbligatorio seguente non cambiano.
+Quando il progetto dichiara anche un proprio `setup`, girano tutti e due e sempre in quest'ordine:
+prima le gemme facoltative, poi il setup del progetto, che resta vincolante e trova `.bundle` già pronta.
+
 La revisione base conservata nella lavorazione può dichiarare in `.closeyourit/quality-gate.yml`
 (versione 1 o 2):
 

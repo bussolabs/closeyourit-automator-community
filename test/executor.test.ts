@@ -871,6 +871,20 @@ describe('runAction', () => {
     expect(calls[0].opts.env.NODE_USE_ENV_PROXY).toBe('1')
   })
 
+  // CYAU-355 — without the setting mise ignores `.ruby-version` and every Ruby command says no version is set.
+  it('every session reads the project Ruby version, also on a machine without the hand-made setting', async () => {
+    vi.stubEnv('MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS', undefined)
+    try {
+      for (const type of ['claude', 'codex', 'shell'] as const) {
+        const {spawn, calls} = makeSpawn({code: 0})
+        await runAction('a', action({type, run: 'x'}), ctx(spawn))
+        expect(calls[0].opts.env.MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS).toBe('ruby')
+      }
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   // CYAU-128: git interprets GIT_EXTERNAL_DIFF as a diff COMMAND to run. Emptying it (='') does not
   // disable it: git tries to launch a program named with the empty string and dies with "external diff died",
   // breaking `git diff` inside every agent session. The real diff is the faithful reproduction of the bug.
