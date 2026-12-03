@@ -45,6 +45,8 @@ if ! incus network show ca-build >/dev/null 2>&1; then
 fi
 
 # --- egress proxy: CONNECT only to the allowlisted hostnames ------------------------------------------------
+# tinyproxy listens on every interface (it cannot bind one address per slot): the host firewall of harden.sh
+# keeps 3128 closed from outside, `Allow` below keeps it to the VM networks (CYAU-327).
 install -m 0644 egress-allowlist /etc/tinyproxy/automator-allowlist
 cat > /etc/tinyproxy/tinyproxy.conf <<CONF
 User tinyproxy

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.70.0] - 2026-12-03
+
+### Security
+
+- **Il server delle macchine virtuali accetta solo l'accesso remoto con chiave.** Le password sono spente e un firewall lascia entrare da fuori solo l'accesso remoto: la porta del proxy non è più raggiungibile da Internet, mentre le macchine virtuali continuano a usarlo. Il workflow prova da fuori che password e porte chiuse vengono rifiutate. (CYAU-327)
+
 ## [0.69.19] - 2026-12-03
 
 ### Security
