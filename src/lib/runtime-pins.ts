@@ -36,6 +36,10 @@ function installedVersion(run: PinCommand, tool: Tool): string | null {
   return result.code === 0 ? /(\d+\.\d+\.\d+)/.exec(result.stdout)?.[1] ?? null : null
 }
 
+export function runtimePinsDiffer(run: PinCommand = defaultPinCommand, pins: Record<Tool, string> = RUNTIME_VERSIONS): boolean {
+  return TOOLS.some(tool => installedVersion(run, tool) !== pins[tool])
+}
+
 export async function reconcileRuntimePins(
   deps: {run?: PinCommand; probe: () => Promise<RuntimeReadiness>},
   pins: Record<Tool, string> = RUNTIME_VERSIONS,

@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest'
-import {defaultPinCommand, reconcileRuntimePins, type PinCommand} from '../src/lib/runtime-pins'
+import {runtimePinsDiffer, defaultPinCommand, reconcileRuntimePins, type PinCommand} from '../src/lib/runtime-pins'
 
 const PINS = {claude: '2.1.274', codex: '0.156.1'}
 
@@ -75,5 +75,17 @@ describe('defaultPinCommand', () => {
     } finally {
       process.umask(previous)
     }
+  })
+})
+
+describe('runtimePinsDiffer', () => {
+  it('only reads versions, including when a CLI is missing', () => {
+    const host = machine({...PINS})
+    expect(runtimePinsDiffer(host.run, PINS)).toBe(false)
+    host.installed.codex = '0.162.1'
+    expect(runtimePinsDiffer(host.run, PINS)).toBe(true)
+    host.installed.claude = null
+    expect(runtimePinsDiffer(host.run, PINS)).toBe(true)
+    expect(host.calls.every(command => command.endsWith(' --version'))).toBe(true)
   })
 })

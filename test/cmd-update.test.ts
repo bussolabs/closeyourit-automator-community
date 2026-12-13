@@ -138,6 +138,10 @@ class TestUpdate extends Update {
     return idleWait(signal)
   }
 
+  protected runtimeUpdatePending(): boolean {
+    return pinResult.outcome === 'updated'
+  }
+
   protected async reconcileRuntimes(): Promise<PinResult> {
     pinCalls += 1
     return pinResult
@@ -1066,6 +1070,26 @@ describe('update — waits for the free machine when a new version exists', () =
     expect(fs.existsSync(updateDrainPath())).toBe(false)
     expect(process.listenerCount('SIGTERM')).toBe(before)
     expect(readUpdateFailure()).toBeNull()
+  })
+
+  it('waits for idle before updating stale CLIs on the current release', async () => {
+    fakeOpts = {current: '1.2.0', manifest}
+    idleHold = busy
+    pinResult = {outcome: 'updated', changes: ['codex']}
+    idleWait = async () => {
+      expect(updateDrainPending(updateDrainPath())).toBe(true)
+      expect(pinCalls).toBe(0)
+      return {held: true, release: () => { idleReleases += 1 }}
+    }
+
+    await run(TestUpdate, ['--install-root', '/opt/a', '--json'])
+
+    expect(waitCalls).toBe(1)
+    expect(pinCalls).toBe(1)
+    expect(calls.download).toBe(0)
+    expect(calls.restart).toBe(1)
+    expect(idleReleases).toBe(1)
+    expect(fs.existsSync(updateDrainPath())).toBe(false)
   })
 
   it('already on the latest version → no signal, no wait: the machine keeps taking work as before', async () => {

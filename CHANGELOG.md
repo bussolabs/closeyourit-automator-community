@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.72.2] - 2026-12-13
+
+### Fixed
+
+- **Codex e Claude si aggiornano anche a coda piena.** Se la macchina ha già l’ultima versione dell’automator ma i motori sono indietro, attende la fine del lavoro in corso e li aggiorna prima di ripartire.
+
 ## [0.72.1] - 2026-12-13
 
 ### Fixed

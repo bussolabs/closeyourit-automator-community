@@ -41,7 +41,7 @@ import {
 } from '../lib/update'
 import {redactSecrets} from '../lib/secret-redaction'
 import {recordUpdateOutcome} from '../lib/update-outcome'
-import {type PinResult, reconcileRuntimePins} from '../lib/runtime-pins'
+import {type PinResult, reconcileRuntimePins, runtimePinsDiffer} from '../lib/runtime-pins'
 import {probeAgentRuntimes} from '../lib/runtime-probe'
 import {AutomatorError, ErrorCodes} from '../errors/error-codes'
 
@@ -538,12 +538,11 @@ export default class Update extends BaseCommand {
     try {
       const probe = this.makeProbe(installRoot, manifestBaseUrl, flags['migrate-service'], skipServicePreflight)
       // CYAU-356 — with the queue full the lock was never free at the hourly check, and the machine stayed behind for
-      // days. A busy machine with a NEW version now waits for its round to end: the drain signal stops new work, the
-      // sessions in progress finish, the lock frees up. Without a new version — or without a readable manifest — it
-      // postpones as before and the machine keeps working.
+      // days. The drain signal stops new work while running sessions finish.
+      // The running updater knows its own pins, so a CLI change may need a second cycle after activation.
       if (idle !== null && !idle.held) {
         const waited = idle.busy === true
-          ? await this.waitForNewRelease(probe, {channel, serverVersion, targetVersion, allowDowngrade: flags['allow-downgrade']})
+          ? await this.waitForPendingUpdate(probe, {channel, serverVersion, targetVersion, allowDowngrade: flags['allow-downgrade']})
           : null
         if (waited === null || !('held' in waited)) {
           return this.emit({
@@ -582,11 +581,15 @@ export default class Update extends BaseCommand {
     return updateDrainPath()
   }
 
+  protected runtimeUpdatePending(): boolean {
+    return runtimePinsDiffer()
+  }
+
   /**
-   * The release the update would install, or `null` when there is none to wait for: already on the latest, no
+   * The release the update would install, or `null` when there is none to wait for: already aligned, no
    * compatible one, or a manifest that does not answer. Read-only, like the dry-run: no lock, no service gate.
    */
-  private newRelease(
+  private pendingUpdate(
     probe: UpdateProbe,
     input: {channel: ReleaseChannel; serverVersion: string | null; targetVersion: string | null; allowDowngrade: boolean},
   ): {fromVersion: string | null; toVersion: string} | null {
@@ -596,6 +599,9 @@ export default class Update extends BaseCommand {
       const selection = input.targetVersion === null
         ? selectTargetRelease(manifest, {channel: input.channel, currentVersion, serverVersion: input.serverVersion, allowDowngrade: input.allowDowngrade})
         : selectPinnedRelease(manifest, {channel: input.channel, currentVersion, targetVersion: input.targetVersion, serverVersion: input.serverVersion})
+      if (selection.decision === 'up-to-date' && currentVersion && this.runtimeUpdatePending()) {
+        return {fromVersion: currentVersion, toVersion: currentVersion}
+      }
       if (selection.decision !== 'update' || selection.target === null) return null
       return {fromVersion: currentVersion, toVersion: selection.target.version}
     } catch {
@@ -609,11 +615,11 @@ export default class Update extends BaseCommand {
    * end the wait right away instead of killing the process with the signal still written. Returns the hold, the
    * outcome to emit, or `null` when there is nothing to wait for.
    */
-  private async waitForNewRelease(
+  private async waitForPendingUpdate(
     probe: UpdateProbe,
     input: {channel: ReleaseChannel; serverVersion: string | null; targetVersion: string | null; allowDowngrade: boolean},
   ): Promise<Extract<IdleHold, {held: true}> | UpdateResult | null> {
-    const release = this.newRelease(probe, input)
+    const release = this.pendingUpdate(probe, input)
     if (release === null) return null
     const file = this.drainFile()
     const drain = markUpdateDrain(file, {toVersion: release.toVersion})
