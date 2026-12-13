@@ -1125,7 +1125,8 @@ describe('resolveReviewDiff', () => {
       git(['-c', 'user.name=Test', '-c', 'user.email=t@example.test', 'commit', '-qm', 'base'])
       const base = git(['rev-parse', 'HEAD'])
       fs.writeFileSync(path.join(repo, 'new.ts'), 'non deve sparire\n')
-      await expect(resolveReviewDiff(base, repo)).rejects.toThrow(/non tracciati/)
+      // CYAU-372 — the refusal names the files: without them the writer cannot tell what to add.
+      await expect(resolveReviewDiff(base, repo)).rejects.toThrow(/non tracciati.*new\.ts/)
     } finally {
       fs.rmSync(repo, {recursive: true, force: true})
     }
@@ -1786,7 +1787,7 @@ describe('executeCrossReview', () => {
     expect(calls[0].args).not.toContain('--sandbox')
     // CYAU-225 — `codex exec` refuses --permission-profile; the profile is chosen by default_permissions.
     expect(calls[0].args).not.toContain('--permission-profile')
-    expect(calls[0].args.at(calls[0].args.indexOf('--model') + 1)).toBe('gpt-6-astra')
+    expect(calls[0].args.at(calls[0].args.indexOf('--model') + 1)).toBe('gpt-6.3-astra')
     expect(calls[0].args.join(' ')).not.toContain('"HOME","CODEX_HOME"')
     expect(calls[0].args.join(' ')).not.toContain('diff --git a/a.ts b/a.ts')
     expect(calls[0].input).toContain('diff --git a/a.ts b/a.ts')

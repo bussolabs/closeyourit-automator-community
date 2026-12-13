@@ -2,7 +2,10 @@ import {spawnSync} from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import {cloneUrl, isSafeSegment, splitRepo} from './workspace'
+import {cloneUrl, isSafeSegment, splitRepo, trustMiseConfig} from './workspace'
+
+/** Re-exported for `automator link`. */
+export {trustMiseConfig}
 import {AutomatorError, ErrorCodes} from '../errors/error-codes'
 
 // Workspace replication from a server MANIFEST (CYAU OneClick), twin of workspace.ts. The server exposes the
@@ -316,12 +319,3 @@ export function defaultReplicationGit(): ReplicationGit {
   }
 }
 
-const MISE_CONFIG_FILES = ['mise.toml', '.mise.toml', '.tool-versions']
-
-/** Trusts every mise config file in a checkout (no shell, argv array). Exported for `automator link`. */
-export function trustMiseConfig(dir: string): void {
-  for (const name of MISE_CONFIG_FILES) {
-    const file = path.join(dir, name)
-    if (fs.existsSync(file)) spawnSync('mise', ['trust', '--quiet', file], {encoding: 'utf8'})
-  }
-}

@@ -13,8 +13,11 @@ import {
   planWorkspace,
   prepareWorkspace,
   remoteMatches,
+  removeSandboxPlaceholders,
+  removeStaleGitLocks,
   repositoryPath,
   resolveGhBinary,
+  SANDBOX_PLACEHOLDER_PATHS,
   splitRepo,
   ticketBranch,
   worktreePath,
@@ -181,6 +184,7 @@ type FakeGitProbe = {
   aligned: Array<{worktreeDir: string; branch: string}>
   localConfig: Map<string, string>
   managedIgnore: string[]
+  trusted: string[]
 }
 
 function fakeGit(
@@ -201,6 +205,7 @@ function fakeGit(
   const aligned: Array<{worktreeDir: string; branch: string}> = []
   const localConfig = new Map<string, string>(Object.entries(state.localConfig ?? {}))
   const managedIgnore: string[] = []
+  const trusted: string[] = []
   const asked: string[] = []
   // Annotated so the inner callbacks keep the WorkspaceGit parameter types (noImplicitAny).
   const probe: FakeGitProbe = {
@@ -212,6 +217,7 @@ function fakeGit(
     aligned,
     localConfig,
     managedIgnore,
+    trusted,
     git: {
       ghBinary: () => (state.ghBinary === undefined ? '/usr/bin/gh' : state.ghBinary),
       exists: () => state.repoExists ?? false,
@@ -244,6 +250,7 @@ function fakeGit(
       localConfig: (_repoDir, key) => localConfig.get(key) ?? null,
       setLocalConfig: (_repoDir, key, value) => { localConfig.set(key, value) },
       ensureManagedIgnore: (repoDir) => { managedIgnore.push(repoDir) },
+      trustToolConfig: (worktreeDir) => { trusted.push(worktreeDir) },
     },
   }
   return probe
@@ -318,6 +325,17 @@ describe('composeManagedIgnore (CYAU-142)', () => {
 })
 
 describe('prepareWorkspace (orchestration with fake git)', () => {
+  // CYAU-373 — tools installed through mise (gh among them) refuse to start in a folder whose mise.toml is not
+  // trusted: the ticket's worktree is trusted on every attempt, not only the reference checkout.
+  it('trusts the tool config of the ticket worktree', () => {
+    const f = fakeGit()
+    prepareWorkspace(
+      {fullName: 'acme/widget', projectKey: 'ACME', ticket: 'CYAU-11', reposBase: '/r', worktreesBase: '/w'},
+      f.git,
+    )
+    expect(f.trusted).toEqual(['/w/ACME/CYAU-11'])
+  })
+
   it('applies the managed ignore to the repository (DoD CYAU-142)', () => {
     const f = fakeGit()
     prepareWorkspace(
@@ -607,6 +625,105 @@ describe('prepareWorkspace (orchestration with fake git)', () => {
   })
 })
 
+/** A sandbox leftover as the host finds it: an empty regular file without write bits. */
+function placeholder(dir: string, relative: string): void {
+  fs.writeFileSync(path.join(dir, relative), '')
+  fs.chmodSync(path.join(dir, relative), 0o444)
+}
+
+describe('removeSandboxPlaceholders (CYAU-367)', () => {
+  let dir: string
+
+  function git(args: string[]): void {
+    const res = spawnSync('git', ['-C', dir, '-c', 'user.email=t@e.st', '-c', 'user.name=Test', ...args], {encoding: 'utf8'})
+    if (res.status !== 0) throw new Error(`git ${args.join(' ')} → ${res.stderr}`)
+  }
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-placeholders-'))
+    git(['init', '-q', '-b', 'main'])
+    fs.writeFileSync(path.join(dir, 'README.md'), '# widget\n')
+    git(['add', '.'])
+    git(['commit', '-qm', 'init'])
+    fs.mkdirSync(path.join(dir, '.claude'))
+  })
+
+  afterEach(() => {
+    fs.rmSync(dir, {recursive: true, force: true})
+  })
+
+  it('deletes the empty, read-only, untracked files with a listed name, and only those', () => {
+    placeholder(dir, '.bashrc')
+    placeholder(dir, '.claude/settings.json')
+    placeholder(dir, 'notes.txt')
+
+    expect(removeSandboxPlaceholders(dir).sort()).toEqual(['.bashrc', '.claude/settings.json'])
+    expect(fs.existsSync(path.join(dir, '.bashrc'))).toBe(false)
+    expect(fs.existsSync(path.join(dir, '.claude/settings.json'))).toBe(false)
+    expect(fs.existsSync(path.join(dir, 'notes.txt'))).toBe(true)
+    expect(fs.existsSync(path.join(dir, '.claude'))).toBe(true)
+  })
+
+  // AC-4 — a real editor file with the same name stays, whether it has content or is versioned.
+  it('keeps a file with content and a tracked file with the same names', () => {
+    fs.writeFileSync(path.join(dir, '.vscode'), '{"editor.tabSize": 2}\n')
+    fs.chmodSync(path.join(dir, '.vscode'), 0o444)
+    fs.writeFileSync(path.join(dir, '.idea'), '')
+    git(['add', '.idea'])
+    git(['commit', '-qm', 'tracked editor file'])
+    fs.chmodSync(path.join(dir, '.idea'), 0o444)
+
+    expect(removeSandboxPlaceholders(dir)).toEqual([])
+    expect(fs.readFileSync(path.join(dir, '.vscode'), 'utf8')).toContain('tabSize')
+    expect(fs.existsSync(path.join(dir, '.idea'))).toBe(true)
+  })
+
+  it('keeps an empty file that can still be written', () => {
+    fs.writeFileSync(path.join(dir, '.zshrc'), '')
+
+    expect(removeSandboxPlaceholders(dir)).toEqual([])
+    expect(fs.existsSync(path.join(dir, '.zshrc'))).toBe(true)
+  })
+
+  it('never follows a link nor deletes a folder', () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-outside-'))
+    try {
+      placeholder(outside, 'target')
+      fs.symlinkSync(path.join(outside, 'target'), path.join(dir, '.profile'))
+      fs.mkdirSync(path.join(dir, '.vscode'))
+      fs.chmodSync(path.join(dir, '.vscode'), 0o555)
+      placeholder(outside, 'settings.json')
+      fs.rmdirSync(path.join(dir, '.claude'))
+      fs.symlinkSync(outside, path.join(dir, '.claude'))
+
+      expect(removeSandboxPlaceholders(dir)).toEqual([])
+      expect(fs.lstatSync(path.join(dir, '.profile')).isSymbolicLink()).toBe(true)
+      expect(fs.existsSync(path.join(outside, 'target'))).toBe(true)
+      expect(fs.lstatSync(path.join(dir, '.vscode')).isDirectory()).toBe(true)
+      expect(fs.existsSync(path.join(outside, 'settings.json'))).toBe(true)
+    } finally {
+      fs.chmodSync(path.join(dir, '.vscode'), 0o755)
+      fs.rmSync(outside, {recursive: true, force: true})
+    }
+  })
+
+  it('deletes nothing when Git cannot say what is tracked', () => {
+    const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-nongit-'))
+    try {
+      placeholder(plain, '.bashrc')
+
+      expect(removeSandboxPlaceholders(plain)).toEqual([])
+      expect(fs.existsSync(path.join(plain, '.bashrc'))).toBe(true)
+    } finally {
+      fs.rmSync(plain, {recursive: true, force: true})
+    }
+  })
+
+  it('does not throw on a missing folder', () => {
+    expect(removeSandboxPlaceholders(path.join(dir, 'missing'))).toEqual([])
+  })
+})
+
 // --- Real probes with real git on temporary local repositories (no network, no mock). ---
 describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
   let root: string
@@ -678,6 +795,18 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
     expect(staged).toContain('app.rb')
     expect(staged).not.toContain('vendor/bundle/')
     expect(staged).not.toContain('node_modules/')
+  })
+
+  // CYAU-367 AC-1 — a resumed worktree full of sandbox leftovers comes back with nothing untracked in it.
+  it('resuming a worktree deletes the sandbox leftovers of earlier rounds', () => {
+    const first = prepare('CYAU-367')
+    fs.mkdirSync(path.join(first.worktreePath, '.claude'))
+    for (const relative of SANDBOX_PLACEHOLDER_PATHS) placeholder(first.worktreePath, relative)
+
+    const second = prepare('CYAU-367')
+
+    expect(second.worktreeAction).toBe('reuse')
+    expect(spawnSync('git', ['-C', second.worktreePath, 'status', '--porcelain', '--untracked-files=all'], {encoding: 'utf8'}).stdout).toBe('')
   })
 
   it('ensureManagedIgnore is best-effort on a non-git dir: it does not throw and writes nothing', () => {
@@ -1226,5 +1355,48 @@ describe('resolveGhBinary', () => {
       'mise which gh': null,
     })
     expect(resolveGhBinary(spawn)).toBeNull()
+  })
+})
+
+describe('removeStaleGitLocks', () => {
+  let repo: string
+  const old = (file: string): void => {
+    fs.writeFileSync(file, '')
+    const then = new Date(Date.now() - 2 * 60 * 60 * 1000)
+    fs.utimesSync(file, then, then)
+  }
+
+  beforeEach(() => {
+    repo = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-locks-'))
+    spawnSync('git', ['-C', repo, 'init', '-q', '-b', 'main'])
+  })
+
+  afterEach(() => {
+    fs.rmSync(repo, {recursive: true, force: true})
+  })
+
+  it('deletes the repository-wide locks a killed git left behind hours ago', () => {
+    old(path.join(repo, '.git', 'packed-refs.lock'))
+    old(path.join(repo, '.git', 'config.lock'))
+
+    expect(removeStaleGitLocks(repo).sort()).toEqual(['config.lock', 'packed-refs.lock'])
+    expect(fs.existsSync(path.join(repo, '.git', 'packed-refs.lock'))).toBe(false)
+  })
+
+  it('keeps a fresh lock: a git command may be running', () => {
+    fs.writeFileSync(path.join(repo, '.git', 'packed-refs.lock'), '')
+
+    expect(removeStaleGitLocks(repo)).toEqual([])
+    expect(fs.existsSync(path.join(repo, '.git', 'packed-refs.lock'))).toBe(true)
+  })
+
+  it('leaves files that are not git locks', () => {
+    old(path.join(repo, '.git', 'automator.lock'))
+
+    expect(removeStaleGitLocks(repo)).toEqual([])
+  })
+
+  it('does nothing outside a git checkout', () => {
+    expect(removeStaleGitLocks(path.join(repo, 'missing'))).toEqual([])
   })
 })

@@ -259,6 +259,11 @@ export interface ArbitrationRequest {
    * judging the code.
    */
   diff?: string
+  /**
+   * CYAU-369 — the OpenRouter model the server named with the work. Only an OpenCode arbiter uses it, and without
+   * one its session cannot start: every disagreement would go to a person.
+   */
+  model?: string
   signal?: AbortSignal
 }
 
@@ -340,7 +345,7 @@ export async function arbitrateDisagreement(
   const session = await (deps.run ?? runSupporterSession)(arbiter, {
     prompt: buildArbitrationPrompt(arbitrable.map(({dispute}) => dispute), request.diff),
     cwd: request.cwd,
-    model: null,
+    model: request.model ?? null,
     timeoutMs: deps.timeoutMs ?? ARBITRATION_TIMEOUT_MS,
     signal: request.signal,
   }).catch((error: unknown) => ({ok: false as const, detail: error instanceof Error ? error.message : String(error)}))

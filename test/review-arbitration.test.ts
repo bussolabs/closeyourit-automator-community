@@ -195,6 +195,22 @@ describe('arbitrating a disagreement (CYAU-336)', () => {
     expect(run.mock.calls[0][1]).toMatchObject({cwd: request.cwd, timeoutMs: ARBITRATION_TIMEOUT_MS})
   })
 
+  it('hands the arbiter the OpenRouter model the server named, so an OpenCode arbiter can start (CYAU-369)', async () => {
+    const run = session(answer([{id: 1, side: 'implementer', reason: 'Il caso vuoto è impossibile.'}]))
+
+    await arbitrateDisagreement({...request, confirmed: [confirmed(1)], model: 'vendor/model-x'}, {run})
+
+    expect(run.mock.calls[0][1]).toMatchObject({model: 'vendor/model-x'})
+  })
+
+  it('without a named model the arbiter session gets none', async () => {
+    const run = session(answer([{id: 1, side: 'implementer', reason: 'Il caso vuoto è impossibile.'}]))
+
+    await arbitrateDisagreement({...request, confirmed: [confirmed(1)]}, {run})
+
+    expect(run.mock.calls[0][1]).toMatchObject({model: null})
+  })
+
   it('the arbiter reads the change under dispute, not only the two positions', async () => {
     const run = session(answer([{id: 1, side: 'reviewer', reason: 'Il diff non copre il caso vuoto.'}]))
 

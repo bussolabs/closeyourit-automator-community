@@ -19,6 +19,8 @@ import {checkPrivateServer, privateServerMessage} from '../lib/private-server'
 import {resolveReviewerRuntime} from '../lib/review-execution'
 import {adoptServiceGuardrailEnv, serviceManager} from '../lib/service'
 import {readLastHang, type HangReport} from '../lib/hang-watchdog'
+import {loadSecrets, type Secrets} from '../lib/config'
+import {machineRepositoryProtection, type Protection, type ProtectionReport} from '../lib/repo-protection'
 
 export default class Doctor extends BaseCommand {
   static description = 'Verifica CLI e runtime agente (claude/codex) prima di avviare il servizio'
@@ -53,6 +55,8 @@ export default class Doctor extends BaseCommand {
     const privateServer = await checkPrivateServer()
     // CYAU-289 — the last hang the watchdog recorded, until the next service start replaces it.
     const lastHang = readLastHang()
+    // CYAU-325 — whether GitHub protects main and the release tags of each assigned repository. Reported, never blocking.
+    const protection = await repositoryProtection()
 
     if (!this.jsonEnabled()) {
       this.log(
@@ -128,6 +132,19 @@ export default class Doctor extends BaseCommand {
         this.log('')
         this.log(describeHang(lastHang))
       }
+      this.log('')
+      if (protection.repositories.length > 0) {
+        this.log(renderTable(
+          ['REPOSITORY', 'RAMO PRINCIPALE', 'PROTETTO', 'ETICHETTE PROTETTE'],
+          protection.repositories.map((r) => [r.repo, `${r.defaultBranch} (${PROTECTION_LABEL[r.branch]})`,
+            PROTECTION_LABEL[r.protected], PROTECTION_LABEL[r.tags]]),
+        ))
+        if (protection.repositories.some((r) => r.protected === 'unknown')) {
+          this.log("«non si sa»: GitHub did not answer with this machine's access. Check it with 'gh auth status'.")
+        }
+      } else {
+        this.log(`Repository protection: not read, ${protection.problem ?? 'no repository assigned to this machine'}.`)
+      }
       if (claudeReview) {
         this.log('')
         this.log(claudeReviewProblem ? `✗ Claude cannot review: ${claudeReviewProblem}` : claudeReviewSignIn(claudeReview))
@@ -174,10 +191,24 @@ export default class Doctor extends BaseCommand {
       ...(liveProbe ? {liveProbe} : {}),
       ...(privateServer.kind === 'none' ? {} : {privateServer}),
       ...(lastHang ? {lastHang} : {}),
+      repositoryProtection: protection,
       // Status and source only: the token itself never reaches the output.
       ...(claudeReview ? {claudeReview: {status: claudeReview.status, source: claudeReview.source}} : {}),
     }
   }
+}
+
+const PROTECTION_LABEL: Record<Protection, string> = {yes: 'sì', no: 'no', unknown: 'non si sa'}
+
+async function repositoryProtection(): Promise<ProtectionReport> {
+  let secrets: Secrets
+  try {
+    secrets = loadSecrets()
+  } catch {
+    return {repositories: [], problem: 'the machine configuration cannot be read'}
+  }
+
+  return machineRepositoryProtection(secrets)
 }
 
 function describeHang(hang: HangReport): string {

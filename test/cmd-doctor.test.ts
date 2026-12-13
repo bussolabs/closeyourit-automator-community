@@ -11,7 +11,15 @@ const probes = vi.hoisted(() => ({
   resolveClaudeReviewCredential: vi.fn(),
   loadSecrets: vi.fn(() => ({})),
   dnsLookup: vi.fn(),
+  machineRepositoryProtection: vi.fn(),
 }))
+
+// CYAU-325: GitHub is never asked for real; by default the real function runs and stops at the missing host.
+vi.mock('../src/lib/repo-protection', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/repo-protection')>()
+  probes.machineRepositoryProtection.mockImplementation(actual.machineRepositoryProtection)
+  return {...actual, machineRepositoryProtection: probes.machineRepositoryProtection}
+})
 
 // CYAU-238: the configured server and its name lookup, never the machine's real ones.
 vi.mock('../src/lib/config', async (importOriginal) => {
@@ -424,5 +432,43 @@ describe('doctor — last hang (CYAU-289)', () => {
 
     expect(stdout).not.toContain('Last hang')
     expect(result).not.toHaveProperty('lastHang')
+  })
+})
+
+// CYAU-325 — doctor says, for each repository of the machine, whether GitHub protects main and the release tags.
+describe('doctor — repository protection (CYAU-325)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    probes.loadSecrets.mockReturnValue({})
+    probes.probeAllAsync.mockResolvedValue(CLI_OK)
+    probes.probeRuntimes.mockResolvedValue([claudeAvailable, codexAvailable])
+    probes.probeLinuxHost.mockResolvedValue([{id: 'linux', ok: true}])
+    probes.probeAgentRuntimes.mockResolvedValue({ready: true})
+    probes.resolveReviewerRuntime.mockResolvedValue({command: '/usr/bin/x', prefix: [], readPaths: []})
+  })
+
+  it('shows sì, no and non si sa per repository, and the same data in the JSON', async () => {
+    const repositories = [
+      {repo: 'o/safe', defaultBranch: 'main', branch: 'yes', tags: 'yes', protected: 'yes'},
+      {repo: 'o/open', defaultBranch: 'main', branch: 'no', tags: 'yes', protected: 'no'},
+      {repo: 'o/unread', defaultBranch: 'develop', branch: 'unknown', tags: 'unknown', protected: 'unknown'},
+    ]
+    probes.machineRepositoryProtection.mockResolvedValueOnce({repositories})
+
+    const {stdout} = await runCaptured(Doctor, [])
+    expect(stdout).toMatch(/o\/safe\s+main \(sì\)\s+sì\s+sì/)
+    expect(stdout).toMatch(/o\/open\s+main \(no\)\s+no\s+sì/)
+    expect(stdout).toMatch(/o\/unread\s+develop \(non si sa\)\s+non si sa\s+non si sa/)
+
+    probes.machineRepositoryProtection.mockResolvedValueOnce({repositories})
+    const {result} = await runCaptured(Doctor, ['--json'])
+    expect(result).toMatchObject({ok: true, repositoryProtection: {repositories}})
+  })
+
+  it('says why nothing was read on a machine that is not registered, and still passes', async () => {
+    const {result, stdout} = await runCaptured(Doctor, [])
+
+    expect(stdout).toContain('Repository protection: not read, host not registered')
+    expect(result).toMatchObject({ok: true, repositoryProtection: {repositories: []}})
   })
 })

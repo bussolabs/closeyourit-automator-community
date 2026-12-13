@@ -188,6 +188,8 @@ export interface WorkspaceGit {
    * the worktrees because `info/exclude` lives in the repository's COMMON gitdir.
    */
   ensureManagedIgnore(repoDir: string): void
+  /** CYAU-373 — trusts the mise config of the ticket worktree, so mise-installed tools (gh) start there. Best-effort. */
+  trustToolConfig?(worktreeDir: string): void
 }
 
 export interface PrepareInput {
@@ -267,7 +269,8 @@ export function inspectWorkspace(input: PrepareInput, git: WorkspaceGit = defaul
 
 /**
  * Prepares (idempotently) the managed checkout and the isolated worktree for a ticket. Clones the repo only if
- * missing, adds the worktree only if missing; otherwise reuses. Never deletes anything. Rejects layouts in
+ * missing, adds the worktree only if missing; otherwise reuses. Never deletes work: on reuse only the sandbox
+ * leftovers go (`removeSandboxPlaceholders`, CYAU-367). Rejects layouts in
  * which worktree and repository nest. Returns the ready paths and what was done.
  */
 export function prepareWorkspace(input: PrepareInput, git: WorkspaceGit = defaultWorkspaceGit()): PrepareResult {
@@ -275,6 +278,7 @@ export function prepareWorkspace(input: PrepareInput, git: WorkspaceGit = defaul
   const {repoPath, worktreePath: wtPath, branch} = inspected
 
   if (inspected.repoAction === 'clone') git.clone(input.url ?? cloneUrl(input.fullName), repoPath)
+  removeStaleGitLocks(repoPath)
   const fetched = fetchTolerant(repoPath, git)
   // CYAU-311 — after a failed fetch the server is not asked: a failed update must not give birth to a new trusted point.
   const confirmedBase = input.base === undefined ? undefined : (fetched ? confirmRemoteCommit(repoPath, input.base, git) : null)
@@ -284,8 +288,16 @@ export function prepareWorkspace(input: PrepareInput, git: WorkspaceGit = defaul
       : () => trustedStartPoint(input.pinnedBase, confirmedBase ?? null, repoPath)
     createTicketWorktree(repoPath, wtPath, branch, git, startPoint)
   }
+  // CYAU-367 — a resumed worktree may hold the sandbox leftovers of earlier rounds: the agent starts without them.
+  if (inspected.worktreeAction === 'reuse') removeSandboxPlaceholders(wtPath)
   // Every attempt, resumed or not, starts from the branch as GitHub has it (CYAU-270), see `alignTicketBranch`.
   git.alignTicketBranch(wtPath, branch)
+  // CYAU-373 — without it gh (a mise shim) refuses to start in the worktree and the staging release cannot read the checks.
+  try {
+    git.trustToolConfig?.(wtPath)
+  } catch {
+    // Best-effort: a missing mise leaves the worktree as it was.
+  }
   ensurePushableRepo(repoPath, git)
   // The output of a dependency-install must never be stageable (CYAU-142): managed ignore in the gitdir,
   // always (re)applied — idempotent, additive, never destructive — so a repo cloned before the fix receives it on reuse.
@@ -472,7 +484,90 @@ export const MANAGED_IGNORE_PATTERNS: readonly string[] = [
   // CYAU-298 — the ticket's images the machine downloads for the session (`ticket-images.ts`): never part of the work.
   '/.closeyourit-images/',
 ]
-const MANAGED_IGNORE_BEGIN = '# >>> closeyourit-automator (CYAU-142) — dependency install output, non committare >>>'
+/**
+ * CYAU-367 — the paths the agent's command sandbox masks inside the worktree. On some hosts its mount points
+ * survive the session as EMPTY, READ-ONLY regular files: never work, but untracked, so the review refuses the whole
+ * job (`review-execution.ts`). Hiding them from the review would hide a real file with the same name too: they
+ * are deleted instead, see `removeSandboxPlaceholders`. A new sandbox that leaves other names is still refused by the
+ * review with its usual message: then this list grows.
+ */
+export const SANDBOX_PLACEHOLDER_PATHS: readonly string[] = [
+  '.bashrc', '.bash_profile', '.bash_login', '.profile', '.zshrc', '.zprofile', '.zshenv', '.zlogin',
+  '.gitconfig', '.gitmodules', '.ripgreprc', '.mcp.json', '.idea', '.vscode',
+  '.claude/agents', '.claude/commands', '.claude/hooks', '.claude/launch.json', '.claude/loop.md',
+  '.claude/output-styles', '.claude/routines', '.claude/scheduled_tasks.json', '.claude/settings.json',
+  '.claude/settings.local.json', '.claude/skills', '.claude/workflows',
+]
+
+/** A sandbox leftover: a regular file (lstat, never a link or a folder), empty and without any write bit. */
+function looksLikePlaceholder(worktree: string, relative: string): boolean {
+  try {
+    // `.claude` must itself be a real folder: a link would make lstat look outside the worktree.
+    const parent = path.dirname(relative)
+    if (parent !== '.' && !fs.lstatSync(path.join(worktree, parent)).isDirectory()) return false
+    const stats = fs.lstatSync(path.join(worktree, relative))
+    return stats.isFile() && stats.size === 0 && (stats.mode & 0o222) === 0
+  } catch {
+    return false
+  }
+}
+
+/**
+ * CYAU-367 — deletes the sandbox leftovers from a worktree, before every review snapshot and when an existing worktree
+ * is resumed. A path goes only when ALL hold: one of `SANDBOX_PLACEHOLDER_PATHS`, a regular file (never a link or a
+ * folder), empty, without write bits, and not tracked by Git. When Git cannot say what is tracked nothing is deleted.
+ * Best-effort, never throws: a file that cannot be deleted stays, and the review reports it as today. Returns the
+ * paths deleted.
+ */
+export function removeSandboxPlaceholders(worktree: string): string[] {
+  const candidates = SANDBOX_PLACEHOLDER_PATHS.filter((relative) => looksLikePlaceholder(worktree, relative))
+  if (candidates.length === 0) return []
+  const listed = spawnSync('git', ['-C', worktree, 'ls-files', '-z', '--', ...candidates.map((relative) => `:(literal)${relative}`)], {
+    encoding: 'utf8', timeout: 30_000, env: {...process.env, GIT_TERMINAL_PROMPT: '0'},
+  })
+  if (listed.error || listed.status !== 0) return []
+  const tracked = new Set(listed.stdout.split('\0').filter(Boolean))
+  const removed: string[] = []
+  for (const relative of candidates) {
+    if (tracked.has(relative)) continue
+    try {
+      fs.unlinkSync(path.join(worktree, relative))
+      removed.push(relative)
+    } catch {
+      // Left in place: the review names it as an untracked file, as before.
+    }
+  }
+  return removed
+}
+
+/** The locks git takes on the whole repository: shared by every worktree of the reference clone. */
+const REPOSITORY_GIT_LOCKS = ['index.lock', 'HEAD.lock', 'packed-refs.lock', 'config.lock', 'shallow.lock'] as const
+/** Far past GIT_TIMEOUT_MS: no git command of a machine holds a lock this long, only one killed mid-way. */
+const STALE_GIT_LOCK_MS = 30 * 60 * 1000
+
+/**
+ * A git command killed by a timeout or a restart leaves its lock in the reference clone, and from then on every
+ * fetch and branch of that repository fails on that machine (pi-21: `packed-refs.lock` from 2 Dec to 11 Dec). Locks
+ * older than STALE_GIT_LOCK_MS are deleted before the fetch. Never throws; returns the names deleted.
+ */
+export function removeStaleGitLocks(repoPath: string, now: number = Date.now()): string[] {
+  const gitDir = path.join(repoPath, '.git')
+  const removed: string[] = []
+  for (const name of REPOSITORY_GIT_LOCKS) {
+    const file = path.join(gitDir, name)
+    try {
+      const stats = fs.lstatSync(file)
+      if (!stats.isFile() || now - stats.mtimeMs < STALE_GIT_LOCK_MS) continue
+      fs.unlinkSync(file)
+      removed.push(name)
+    } catch {
+      // Missing or not deletable: the fetch reports it as before.
+    }
+  }
+  return removed
+}
+
+const MANAGED_IGNORE_BEGIN ='# >>> closeyourit-automator (CYAU-142) — dependency install output, non committare >>>'
 const MANAGED_IGNORE_END = '# <<< closeyourit-automator (CYAU-142) <<<'
 
 /** Trusted setup outputs must not enter ticket commits. Append-only keeps concurrent declarations intact. */
@@ -722,6 +817,9 @@ export function defaultWorkspaceGit(
       const value = result.stdout.trim()
       return result.ok && value.length > 0 ? value : null
     },
+    trustToolConfig(worktreeDir) {
+      trustMiseConfig(worktreeDir)
+    },
     ensureManagedIgnore(repoDir) {
       // `rev-parse --git-path info/exclude` resolves the correct path even for non-standard layouts; for a
       // clone it is `<repoDir>/.git/info/exclude`, common to all worktrees. Best-effort like `fetchOrigin`: a
@@ -751,5 +849,15 @@ export function defaultWorkspaceGit(
         fs.rmSync(tmp, {force: true})
       }
     },
+  }
+}
+
+const MISE_CONFIG_FILES = ['mise.toml', '.mise.toml', '.tool-versions']
+
+/** Trusts every mise config file in a checkout (no shell, argv array). */
+export function trustMiseConfig(dir: string): void {
+  for (const name of MISE_CONFIG_FILES) {
+    const file = path.join(dir, name)
+    if (fs.existsSync(file)) spawnSync('mise', ['trust', '--quiet', file], {encoding: 'utf8'})
   }
 }

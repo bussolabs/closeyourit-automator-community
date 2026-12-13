@@ -1654,7 +1654,7 @@ describe('runOnce — cost and model at delivery (CYRA-872)', () => {
         await ask('Check the work')
         return {status: 'passed', summary: 'Checked', block: null}
       }})
-    expect(deliver.mock.calls[0][0]).toMatchObject({cost_usd: 0.0114, token_usage: tokens, model: 'gpt-6-astra'})
+    expect(deliver.mock.calls[0][0]).toMatchObject({cost_usd: 0.00896, token_usage: tokens, model: 'gpt-6.3-astra'})
     expect(recordSessionCost).toHaveBeenCalledWith(auxiliary, undefined)
   })
 
@@ -1662,10 +1662,10 @@ describe('runOnce — cost and model at delivery (CYRA-872)', () => {
     const deliver = vi.fn(async (): Promise<AttemptDeliveryResult> => ({outcome: 'ok', status: 200}))
     const recordSessionCost = vi.fn()
     const {log} = await dispatch({engine: 'codex', stdout: JSON.stringify(TRIAGE_RESULT), usageStdout: codexOut(true), deliver, recordSessionCost})
-    expect(deliver).toHaveBeenCalledWith(expect.objectContaining({cost_usd: 0.0114,
-      token_usage: tokens, model: 'gpt-6-astra', result: TRIAGE_RESULT}))
-    expect(recordSessionCost).toHaveBeenCalledWith(codexOut(true), 'gpt-6-astra')
-    expect(log).toContain('session_cost_usd: 0.0114')
+    expect(deliver).toHaveBeenCalledWith(expect.objectContaining({cost_usd: 0.00896,
+      token_usage: tokens, model: 'gpt-6.3-astra', result: TRIAGE_RESULT}))
+    expect(recordSessionCost).toHaveBeenCalledWith(codexOut(true), 'gpt-6.3-astra')
+    expect(log).toContain('session_cost_usd: 0.00896')
     expect(log).toContain('cost_basis: estimated-standard')
   })
 
@@ -1676,7 +1676,7 @@ describe('runOnce — cost and model at delivery (CYRA-872)', () => {
       .mockResolvedValue({outcome: 'complete', runStatus: 'success', errorCode: null})
     await dispatch({engine: 'codex', stdout: JSON.stringify(TRIAGE_RESULT), usageStdout: codexOut(true), deliver, authorizedCwd: dir, afterRuntime})
     expect(deliver).toHaveBeenCalledTimes(1)
-    expect(deliver.mock.calls[0][0]).toMatchObject({cost_usd: 0.0228,
+    expect(deliver.mock.calls[0][0]).toMatchObject({cost_usd: 0.01792,
       token_usage: {input_tokens: 2000, cached_input_tokens: 800, output_tokens: 200}})
   })
 
@@ -1704,8 +1704,8 @@ describe('runOnce — cost and model at delivery (CYRA-872)', () => {
     expect(deliver.mock.calls[0][0].token_usage).toEqual(tokens)
     // Local spend also records the cross-review; only the two work sessions belong to the delivery.
     expect(recordSessionCost).toHaveBeenCalledTimes(3)
-    expect(recordSessionCost.mock.calls.filter(([, model]) => model === 'gpt-6-astra')).toEqual(
-      (missingFirst ? ['', codexOut(true)] : [codexOut(true), '']).map(stdout => [stdout, 'gpt-6-astra']),
+    expect(recordSessionCost.mock.calls.filter(([, model]) => model === 'gpt-6.3-astra')).toEqual(
+      (missingFirst ? ['', codexOut(true)] : [codexOut(true), '']).map(stdout => [stdout, 'gpt-6.3-astra']),
     )
     expect(recordSessionCost.mock.calls.filter(([, model]) => model === undefined)).toEqual([
       ['{"status":"accepted","summary":"Conforme"}', undefined],
@@ -1721,7 +1721,7 @@ describe('runOnce — cost and model at delivery (CYRA-872)', () => {
       executionPhase: 'autopilot', ticketCode: 'CYAU-277', authorizedCwd: dir, deliver,
       verify: async () => ({status: 'failed', summary: 'Checks failed'}), afterVerificationFailure})
     expect(deliver).toHaveBeenCalledTimes(1)
-    expect(deliver.mock.calls[0][0]).toMatchObject({cost_usd: 0.0228,
+    expect(deliver.mock.calls[0][0]).toMatchObject({cost_usd: 0.01792,
       token_usage: {input_tokens: 2000, cached_input_tokens: 800, output_tokens: 200},
       result: {state: 'blocked', failure: {category: 'quality_gate', retryable: false}}})
   })

@@ -506,7 +506,7 @@ export async function resolveReviewDiff(
       throw invalidExecution('La review contiene un submodule sporco o un aggiornamento gitlink non revisionabile integralmente')
     }
     if (statusEntriesBefore.some((entry) => entry.startsWith('? '))) {
-      throw invalidExecution('La review contiene file non tracciati non esclusi da regole versionate: aggiungerli all’indice Git prima della review')
+      throw invalidExecution(untrackedFilesMessage(statusEntriesBefore))
     }
 
     let snapshotTree: string
@@ -569,7 +569,7 @@ export async function resolveReviewDiff(
       throw invalidExecution('La review contiene un submodule sporco o un aggiornamento gitlink non revisionabile integralmente')
     }
     if (statusEntriesAfter.some((entry) => entry.startsWith('? '))) {
-      throw invalidExecution('La review contiene file non tracciati non esclusi da regole versionate: aggiungerli all’indice Git prima della review')
+      throw invalidExecution(untrackedFilesMessage(statusEntriesAfter))
     }
     if (diffBytes.length > MAX_REVIEW_TOTAL_DIFF_BYTES) {
       throw invalidExecution(`Review diff too large (at most ${MAX_REVIEW_TOTAL_DIFF_BYTES} bytes)`)
@@ -2002,4 +2002,11 @@ export async function runOpencodeResultReview(
   } catch {
     return {ok: false, detail: 'invalid reviewer output'}
   }
+}
+
+// CYAU-372 — name the untracked files: without them the writer cannot tell what to add before the next review.
+function untrackedFilesMessage(entries: string[]): string {
+  const names = entries.filter((entry) => entry.startsWith('? ')).map((entry) => entry.slice(2))
+  const shown = names.slice(0, 3).map((name) => name.slice(0, 120)).join(', ')
+  return `La review contiene file non tracciati non esclusi da regole versionate: aggiungerli all’indice Git prima della review: ${shown}${names.length > 3 ? ', …' : ''}`
 }

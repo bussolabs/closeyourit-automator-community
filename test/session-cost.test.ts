@@ -32,15 +32,16 @@ describe('Codex standard cost estimates', () => {
 
   it('sums turns without charging cached input twice', () => {
     const stdout = [turn(1000, 400, 100), turn(2000, 500, 200)].join('\n')
-    expect(codexSessionUsage(stdout, DEFAULT_CODEX_MODEL)).toEqual({
+    expect(codexSessionUsage(stdout, 'gpt-6-astra')).toEqual({
       tokens: {input_tokens: 3000, cached_input_tokens: 900, output_tokens: 300}, costUsd: 0.0369,
     })
-    expect(sessionCostUsd(stdout, DEFAULT_CODEX_MODEL)).toBeCloseTo(0.0369)
+    expect(sessionCostUsd(stdout, 'gpt-6-astra')).toBeCloseTo(0.0369)
+    expect(sessionCostUsd(stdout, DEFAULT_CODEX_MODEL)).toBeCloseTo(0.02916)
   })
 
   it('applies long-context rates per turn rather than to aggregate usage', () => {
-    expect(sessionCostUsd(turn(272001, 1000, 200), DEFAULT_CODEX_MODEL)).toBeCloseTo(5.43702)
-    expect(sessionCostUsd([turn(200000, 0, 0), turn(200000, 0, 0)].join('\n'), DEFAULT_CODEX_MODEL)).toBe(4)
+    expect(sessionCostUsd(turn(272001, 1000, 200), 'gpt-6-astra')).toBeCloseTo(5.43702)
+    expect(sessionCostUsd([turn(200000, 0, 0), turn(200000, 0, 0)].join('\n'), 'gpt-6-astra')).toBe(4)
   })
 
   it('retains tokens for unknown models without inventing a cost', () => {

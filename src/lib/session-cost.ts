@@ -16,11 +16,13 @@ export interface TokenUsage {
   output_tokens: number
 }
 
-// Standard USD per million tokens, checked 2026-11-23:
+// Standard USD per million tokens, checked 2026-11-23 (gpt-6-astra) and 2026-12-13 (gpt-6.3-astra):
 // https://developers.openai.com/api/docs/models/gpt-6-astra
+// https://developers.openai.com/api/docs/models/gpt-6.3-astra
 // An estimate only: subscription billing, cache writes and service-tier discounts/surcharges are not exposed.
 const CODEX_PRICES: Readonly<Record<string, {input: number; cached: number; output: number}>> = {
   'gpt-6-astra': {input: 10, cached: 1, output: 50},
+  'gpt-6.3-astra': {input: 8, cached: 0.4, output: 40},
 }
 
 export function sumTokenUsage(a: TokenUsage | null, b: TokenUsage | null): TokenUsage | null {

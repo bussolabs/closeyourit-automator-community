@@ -28,7 +28,7 @@ describe('buildCodexArgv', () => {
       '-c', 'hooks.PreToolUse=[{matcher="^(Bash|Shell|shell|shell_command|exec_command)$", hooks=[{type="command", command="/bin/sh -c \'exit 2\'", timeout=5}]}]',
       '-c', 'shell_environment_policy.inherit="none"',
       '--model',
-      'gpt-6-astra',
+      'gpt-6.3-astra',
       '--',
       'analizza il repo',
     ])
@@ -58,7 +58,7 @@ describe('buildCodexArgv', () => {
 
   it('without model → uses the pinned Codex model', () => {
     const args = buildCodexArgv(codexAction({run: 'x'}))
-    expect(args.at(args.indexOf('--model') + 1)).toBe('gpt-6-astra')
+    expect(args.at(args.indexOf('--model') + 1)).toBe('gpt-6.3-astra')
   })
 
   it('sandbox ALWAYS present with the read-only default even without explicit configuration (authoritative on confinement)', () => {
@@ -87,7 +87,7 @@ describe('buildCodexArgv', () => {
       '-c', 'hooks.PreToolUse=[{matcher="^(Bash|Shell|shell|shell_command|exec_command)$", hooks=[{type="command", command="/bin/sh -c \'exit 2\'", timeout=5}]}]',
       '-c', 'shell_environment_policy.inherit="none"',
       '--model',
-      'gpt-6-astra',
+      'gpt-6.3-astra',
       '--',
       'x',
     ])

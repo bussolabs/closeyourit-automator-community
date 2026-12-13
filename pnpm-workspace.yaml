@@ -22,6 +22,10 @@ allowBuilds:
 # Transitive dependency via @vitest/coverage-v8 -> test-exclude -> glob -> foreground-child, the
 # only one in the lockfile (7.0.6): test toolchain, never in the published package. Forces the
 # fixed 7.1.0, a minor of the same 7.x series accepted by foreground-child (`^7.0.6`). See CYAU-362.
+# 7.1.0 is in turn exposed to CVE-2026-137197 (GHSA-w3gc-668g-rf8f, high, CWE-78): the batch-file
+# detection is bypassed when the command is not a plain program name or path (quotes, spaces,
+# trailing whitespace, a PATHEXT in options.env), so arguments are escaped for a regular program
+# and can inject commands. Forced to the fixed 7.1.1, same 7.x series (See CYAU-368).
 #
 # fast-uri < 3.1.5 is vulnerable to host confusion via backslash authority introducer
 # (CVE-2026-18446, GHSA-7p8r-x3mc-p8w7, high). Transitive dependency via ajv; forced to
@@ -90,7 +94,7 @@ allowBuilds:
 overrides:
   "brace-expansion@<2.1.7": "2.1.7"
   "brace-expansion@>=5.0.0 <5.0.12": "5.0.12"
-  "cross-spawn@<7.1.0": "7.1.0"
+  "cross-spawn@<7.1.1": "7.1.1"
   "fast-uri@<3.1.7": "3.1.7"
   "nanoid@<3.3.18": "3.3.18"
   "postcss@<8.5.23": "8.5.23"

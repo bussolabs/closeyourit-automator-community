@@ -2,6 +2,72 @@
 
 ## [Unreleased]
 
+## [0.72.1] - 2026-12-13
+
+### Fixed
+
+- **La copia pubblica torna a pubblicarsi.** Un test sulla protezione dei repository falliva solo nella copia pubblica, perché la sua preparazione rinominava due risposte finte e non l'elenco dei repository: ora il test le costruisce dal nome e passa in entrambe.
+
+## [0.72.0] - 2026-12-13
+
+### Changed
+
+- **Codex usa gpt-6.3-astra.** Le macchine passano a Codex 0.177.4 con il modello gpt-6.3-astra e a Claude Code 2.1.346. L'aggiornamento prova le nuove versioni e torna alle precedenti se la prova fallisce.
+
+## [0.71.8] - 2026-12-13
+
+### Fixed
+
+- **Gli strumenti partono nella cartella del ticket.** La macchina si fida della configurazione degli strumenti di ogni cartella di lavoro, così `gh` parte e il rilascio in staging legge i controlli della proposta.
+
+## [0.71.7] - 2026-12-12
+
+### Fixed
+
+- **La rilettura dice quali file mancano.** Quando rifiuta un lavoro per file non aggiunti a Git, ora ne scrive i nomi, così il tentativo dopo li può aggiungere invece di fermarsi.
+
+## [0.71.6] - 2026-12-11
+
+### Fixed
+
+- **Le macchine tornano ad aggiornarsi.** Il controllo della firma dei pacchetti (CYAU-321) richiede un piano GitHub a pagamento: senza, ogni rilascio falliva e nessuna versione nuova arrivava alle macchine. Il controllo è tolto finché non si decide il piano.
+
+## [0.71.5] - 2026-12-11
+
+### Fixed
+
+- **Un blocco git abbandonato non ferma più una macchina per giorni.** Prima di aggiornare un repository, la macchina toglie i blocchi di git rimasti da più di 30 minuti da un comando interrotto. (CYAU-371)
+
+## [0.71.4] - 2026-12-10
+
+### Security
+
+- **L'aggiornamento automatico installa solo pacchetti firmati dal nostro rilascio.** Prima di aprire il pacchetto, `automator update` verifica con GitHub che la firma venga dal nostro repository e dal nostro flusso di rilascio. Senza una firma valida il pacchetto non viene aperto e il pannello mostra «aggiornamento non riuscito». (CYAU-321)
+
+## [0.71.3] - 2026-12-07
+
+### Fixed
+
+- **I disaccordi tra le due macchine li decide di nuovo il terzo motore.** L'arbitro OpenCode partiva senza modello e ogni disaccordo finiva a una persona: ora riceve il modello indicato dal server. (CYAU-369)
+
+## [0.71.1] - 2026-12-06
+
+### Security
+
+- **La libreria cross-spawn usata dagli strumenti di test passa alla versione 7.1.1.** La versione 7.1.0 permetteva di iniettare comandi su Windows quando il comando non è un semplice nome o percorso di programma. Il programma pubblicato non cambia. (CYAU-368)
+
+## [0.71.2] - 2026-12-06
+
+### Fixed
+
+- **Un lavoro finito non si ferma più alla revisione per i file vuoti lasciati dal recinto dei comandi dell'agente.** La macchina li cancella prima di ogni controllo e quando riprende la cartella di lavoro. Cancella solo file vuoti, protetti in scrittura, non versionati e con un nome dell'elenco; un file vero con lo stesso nome resta, e la revisione lo segnala come prima. (CYAU-367)
+
+## [0.71.0] - 2026-12-03
+
+### Security
+
+- **La chiave GitHub di una sessione non può avere più permessi di quelli della sua fase.** Una chiave con permessi in più non arriva alla sessione, e il registro dice quali erano. `automator doctor` mostra per ogni repository se GitHub protegge il ramo principale e le etichette di versione: «sì», «no» o «non si sa», anche in `--json`. (CYAU-325)
+
 ## [0.70.1] - 2026-12-03
 
 ### Fixed

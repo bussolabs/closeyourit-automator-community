@@ -1,3 +1,4 @@
+import {spawnSync} from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -779,6 +780,80 @@ describe('persistent ticket cycle', () => {
     const execution = result()
     await lifecycle.afterRuntime(execution.raw, execution.normalized)
     expect(readRun(runPath(input.runId, runsBase)).run?.checkpoints.at(-1)).toMatchObject({phase: 'in_review'})
+  })
+
+  // CYAU-367 — the sandbox leftovers go before every snapshot: a job with only those untracked reaches the review.
+  describe('sandbox leftovers in the worktree', () => {
+    function realWorktree(): string {
+      const dir = temporaryDirectory()
+      for (const args of [['init', '-q', '-b', 'main'], ['add', '.'], ['commit', '-q', '--allow-empty', '-m', 'init']]) {
+        const res = spawnSync('git', ['-C', dir, '-c', 'user.email=t@e.st', '-c', 'user.name=Test', ...args], {encoding: 'utf8'})
+        if (res.status !== 0) throw new Error(res.stderr)
+      }
+      fs.mkdirSync(path.join(dir, '.claude'))
+      return dir
+    }
+
+    function leftover(dir: string, relative: string, content = ''): void {
+      fs.writeFileSync(path.join(dir, relative), content)
+      fs.chmodSync(path.join(dir, relative), 0o444)
+    }
+
+    // The review's own refusal, reduced to what matters here: any untracked file stops it.
+    function refusingSnapshot(dir: string, seen: string[][]) {
+      return vi.fn(async () => {
+        const untracked = spawnSync('git', ['-C', dir, 'ls-files', '--others', '--exclude-standard'], {encoding: 'utf8'})
+          .stdout.split('\n').filter(Boolean)
+        seen.push(untracked)
+        if (untracked.length) throw new Error('La review contiene file non tracciati non esclusi da regole versionate')
+        return {baseCommit: 'a'.repeat(40), snapshotTree: 'b'.repeat(40), diffSha256: 'c'.repeat(64), diff: 'diff'}
+      })
+    }
+
+    function cycleIn(dir: string, runsBase: string, overrides: Record<string, unknown>) {
+      const real = {...workspace, worktreePath: dir}
+      return provider(runsBase, {
+        prepareWorkspace: vi.fn(() => ({...real, repoAction: 'clone', worktreeAction: 'add'})),
+        inspectWorkspace: vi.fn(() => real),
+        ...overrides,
+      })
+    }
+
+    it('a job whose only untracked files are leftovers reaches the review (AC-2)', async () => {
+      const dir = realWorktree()
+      const seen: string[][] = []
+      const executeReview = vi.fn(async ({selection}: {selection: {reviewer: 'claude' | 'codex' | null}}) => ({
+        status: 'completed' as const, reviewer: selection.reviewer, findings: [], detail: null,
+        attestation: {reviewedBaseCommit: 'a'.repeat(40), reviewedSnapshotTree: 'b'.repeat(40), reviewedDiffSha256: 'c'.repeat(64)},
+      }))
+      const runsBase = temporaryDirectory()
+      const lifecycle = await cycleIn(dir, runsBase, {resolveReviewDiff: refusingSnapshot(dir, seen), executeReview}).prepare(input)
+      await lifecycle.beforeRuntime()
+      for (const relative of ['.bashrc', '.gitconfig', '.vscode', '.claude/settings.json']) leftover(dir, relative)
+      const execution = result()
+      await lifecycle.afterRuntime(execution.raw, execution.normalized)
+
+      expect(seen.length).toBeGreaterThan(0)
+      expect(seen.every((untracked) => untracked.length === 0)).toBe(true)
+      expect(executeReview).toHaveBeenCalled()
+      expect(readRun(runPath(input.runId, runsBase)).run?.checkpoints.at(-1)).toMatchObject({phase: 'in_review'})
+    })
+
+    it('an editor file with content stays and the review still reports it (AC-4)', async () => {
+      const dir = realWorktree()
+      const seen: string[][] = []
+      const executeReview = vi.fn()
+      const lifecycle = await cycleIn(dir, temporaryDirectory(), {resolveReviewDiff: refusingSnapshot(dir, seen), executeReview}).prepare(input)
+      await lifecycle.beforeRuntime()
+      leftover(dir, '.bashrc')
+      leftover(dir, '.vscode', '{"editor.tabSize": 2}\n')
+      const execution = result()
+      await lifecycle.afterRuntime(execution.raw, execution.normalized)
+
+      expect(seen[0]).toEqual(['.vscode'])
+      expect(fs.readFileSync(path.join(dir, '.vscode'), 'utf8')).toContain('tabSize')
+      expect(executeReview).not.toHaveBeenCalled()
+    })
   })
 
   it('retry prompt handles findings without aspect and with detail', async () => {

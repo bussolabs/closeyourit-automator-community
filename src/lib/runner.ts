@@ -1382,8 +1382,10 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
               conversationReason = 'conversation registry not writable'
             }
           }
-          // A fresh token per session: it lasts one hour, the same as the phase cap.
-          const githubToken = claimedTicket && opts.githubToken ? await opts.githubToken(claimedTicket) : undefined
+          // A fresh token per session: it lasts one hour, the same as the phase cap. CYAU-325: checked against the phase.
+          const githubToken = claimedTicket && opts.githubToken
+            ? await opts.githubToken(claimedTicket, workflowDelivery?.executionPhase)
+            : undefined
           pulse?.open()
           execution = await executeRuntime(runtime, name, attemptAction, {
             playbookDir: opts.playbookDir,

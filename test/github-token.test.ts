@@ -1,6 +1,6 @@
 import {describe, expect, it, vi} from 'vitest'
 import {type Secrets} from '../src/lib/config'
-import {makeGithubTokenFetcher} from '../src/lib/github-token'
+import {excessGithubPermissions, makeGithubTokenFetcher} from '../src/lib/github-token'
 
 // CYAU-248 — before a ticket session the host asks the server for a GitHub token scoped to that ticket.
 // The shape GitHub mints today: ~390 characters, with `.` and `-` (CYAU-248).
@@ -43,6 +43,54 @@ describe('makeGithubTokenFetcher', () => {
     await expect(makeGithubTokenFetcher(secrets, {fetchFn: respond(200, {data: {token: 'not-a-github-token'}}), log})('ALEX-78'))
       .resolves.toBeUndefined()
     expect(log.mock.calls.flat().join(' ')).not.toMatch(/gh[pousr]_/)
+  })
+
+  // CYAU-325 — the machine compares the permissions the server declares with the phase's row of the table.
+  it('withholds a token whose permissions exceed the phase, and logs which ones', async () => {
+    const log = vi.fn()
+    const fetchFn = respond(200, {data: {token: TOKEN, permissions: {
+      metadata: 'read', contents: 'write', pull_requests: 'write', administration: 'write',
+    }}})
+
+    await expect(makeGithubTokenFetcher(secrets, {fetchFn, log})('ALEX-78', 'autopilot')).resolves.toBeUndefined()
+    expect(log).toHaveBeenCalledWith(
+      'github token: withheld for ALEX-78 (autopilot), permissions beyond the phase: administration:write')
+    expect(log.mock.calls.flat().join(' ')).not.toContain(TOKEN)
+  })
+
+  it('withholds a write token from a read phase', async () => {
+    const log = vi.fn()
+    const fetchFn = respond(200, {data: {token: TOKEN, permissions: {metadata: 'read', contents: 'write', checks: 'read'}}})
+
+    await expect(makeGithubTokenFetcher(secrets, {fetchFn, log})('ALEX-78', 'planner')).resolves.toBeUndefined()
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('permissions beyond the phase: contents:write'))
+  })
+
+  it('gives a token whose permissions stay within the phase', async () => {
+    const log = vi.fn()
+    const fetchFn = respond(200, {data: {token: TOKEN, permissions: {
+      metadata: 'read', contents: 'write', pull_requests: 'write', checks: 'read', statuses: 'read', actions: 'read',
+    }}})
+
+    await expect(makeGithubTokenFetcher(secrets, {fetchFn, log})('ALEX-78', 'autopilot')).resolves.toBe(TOKEN)
+    await expect(makeGithubTokenFetcher(secrets, {fetchFn: respond(200, {data: {token: TOKEN, permissions: {contents: 'read'}}}), log})(
+      'ALEX-78', 'triage')).resolves.toBe(TOKEN)
+    expect(log).not.toHaveBeenCalled()
+  })
+
+  it('gives the token of a server that does not declare permissions, and logs it went unchecked', async () => {
+    const log = vi.fn()
+    const fetchFn = respond(200, {data: {env: 'GH_TOKEN', token: TOKEN, expires_at: '2026-10-08T20:00:00Z'}})
+
+    await expect(makeGithubTokenFetcher(secrets, {fetchFn, log})('ALEX-78', 'autopilot')).resolves.toBe(TOKEN)
+    expect(log).toHaveBeenCalledWith(
+      'github token: permissions not declared by the server for ALEX-78 (autopilot), token given unchecked')
+  })
+
+  it('without a known phase only read permissions pass', () => {
+    expect(excessGithubPermissions({contents: 'read', metadata: 'read'})).toEqual([])
+    expect(excessGithubPermissions({contents: 'write', pull_requests: 'write'})).toEqual(['contents:write', 'pull_requests:write'])
+    expect(excessGithubPermissions({contents: 'superuser', checks: 3}, 'autopilot')).toEqual(['checks:?', 'contents:superuser'])
   })
 
   it('does not call the server without a host identity', async () => {

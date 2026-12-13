@@ -24,7 +24,7 @@ describe('probeAgentRuntimes', () => {
     const codex = calls.find((call) => call.cmd === 'codex')!.args
     expect(claude.at(claude.indexOf('--model') + 1)).toBe('claude-opus-5-5')
     expect(claude.at(claude.indexOf('--settings') + 1)).toBe('/g/settings.json')
-    expect(codex.at(codex.indexOf('--model') + 1)).toBe('gpt-6-astra')
+    expect(codex.at(codex.indexOf('--model') + 1)).toBe('gpt-6.3-astra')
     expect(codex.indexOf('--json')).toBeGreaterThan(-1)
     expect(codex.indexOf('--json')).toBeLessThan(codex.indexOf('--'))
   })

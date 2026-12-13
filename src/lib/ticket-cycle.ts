@@ -87,6 +87,7 @@ import {
 import {
   inspectWorkspace,
   prepareWorkspace,
+  removeSandboxPlaceholders,
   type PrepareInput,
   type PrepareResult,
 } from './workspace'
@@ -557,8 +558,14 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
   const reviewTimeoutMs = options.reviewTimeoutMs ?? 15 * 60_000
   const chooseReviewer = options.selectReviewer ?? ((implementer: RuntimeId, mode?: ReviewMode, reviewer?: ReviewerId) =>
     selectServerReviewer(implementer, {availability: options.reviewerAvailability, mode, reviewer}))
-  const resolveDiff = options.resolveReviewDiff ?? ((base, cwd, signal) =>
+  const resolveSnapshot = options.resolveReviewDiff ?? ((base, cwd, signal) =>
     resolveReviewDiff(base, cwd, {signal, timeoutMs: Math.min(reviewTimeoutMs, 30_000)}))
+  // CYAU-367 — every snapshot (gate, review, delivery) is taken here: the sandbox leftovers go first, or the review
+  // refuses the job for untracked files. What cannot be deleted stays, and the review reports it as before.
+  const resolveDiff = (base: string, cwd: string, signal?: AbortSignal): Promise<ResolvedReviewDiff> => {
+    removeSandboxPlaceholders(cwd)
+    return resolveSnapshot(base, cwd, signal)
+  }
   const arbitrate = (request: ArbitrationRequest) => arbitrateDisagreement(request, {
     run: options.runArbitrationSession,
     availability: options.reviewerAvailability,
@@ -1226,6 +1233,7 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
               cwd: prepared.worktreePath,
               // The same masked diff the reviewer read: the third engine may have no tools to open a file with.
               diff: snapshot.diff,
+              model: input.reviewerModel,
               signal: signal ?? input.signal,
             })
             const findings = [

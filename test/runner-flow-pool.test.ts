@@ -11,6 +11,7 @@ import {PlaybookSchema, type Playbook} from '../src/lib/schema'
 import {readPulse, type SessionPulse} from '../src/lib/session-pulse'
 import {updateDrainPath} from '../src/lib/paths'
 import {markUpdateDrain} from '../src/lib/update-drain'
+import {makeGithubTokenFetcher} from '../src/lib/github-token'
 
 // CYAU-69: the dispatch of the due actions uses `runFlowPool` (PER-STEP concurrency) ONLY in skill-mode; in
 // prompt-mode it stays SERIAL and unchanged. Here we verify both paths with a "gated" runtime: every
@@ -794,6 +795,70 @@ describe('runOnce — atomic queue take-over (CYAU-169)', () => {
       {logName: 'q-CYAU-1', githubToken: 'token-of-CYAU-1', cyiAuth: 'cyi_u_service'},
       {logName: 'q-CYAU-2', githubToken: undefined, cyiAuth: 'cyi_u_service'},
     ])
+  })
+
+  // CYAU-325 — the token is checked against the phase the claim signed, so the fetcher must know it.
+  it('asks the GitHub token with the phase of the session', async () => {
+    const p = paths()
+    seedDue(p.stateFile, ['q'])
+    const runtime: AgentRuntime = {
+      id: 'fake',
+      healthCheck: async () => ({available: true}),
+      execute: () => ({result: Promise.resolve(ok()), cancel: () => undefined}),
+    }
+    const {claimQueue} = claimSource(['CYAU-1'])
+    const githubToken = vi.fn(async () => undefined)
+    const deliver = vi.fn(async () => ({outcome: 'ok' as const, status: 200}))
+
+    await runOnce({
+      playbook: playbookWith(['q']), playbookDir: dir, now, ...p,
+      runtime, skillsMode: true, flowMaxParallel: 1,
+      ticketQueues: {q: target}, claimQueue, githubToken,
+      preflight: async () => ({
+        outcome: 'admit' as const, state: 'ready' as const, reason: 'ok', audit: [],
+        workflowDelivery: {executionPhase: 'planner' as const, attemptId: 'attempt-1', ticketCode: 'CYAU-1', deliver},
+      }),
+    })
+
+    expect(githubToken).toHaveBeenCalledWith('CYAU-1', 'planner')
+  })
+
+  // CYAU-325 AC-3 — a token with a permission beyond the phase never reaches the session, which still starts.
+  it('starts the session without the token when the server grants more than the phase allows', async () => {
+    const p = paths()
+    seedDue(p.stateFile, ['q'])
+    const seen: Array<{githubToken?: string}> = []
+    const runtime: AgentRuntime = {
+      id: 'fake',
+      healthCheck: async () => ({available: true}),
+      execute: (_name, _action, ctx) => {
+        seen.push({githubToken: (ctx as {secrets?: {githubToken?: string}}).secrets?.githubToken})
+        return {result: Promise.resolve(ok()), cancel: () => undefined}
+      },
+    }
+    const {claimQueue} = claimSource(['CYAU-1'])
+    const token = `ghs_${'A1b2'.repeat(20)}`
+    const log = vi.fn()
+    const githubToken = makeGithubTokenFetcher({sync: {apiUrl: 'https://cyi.test'}, host: {id: 'host-1', token: 'cyi_ah_hosttoken'}}, {
+      log,
+      fetchFn: async () => new Response(JSON.stringify({data: {token, permissions: {contents: 'write', administration: 'write'}}}), {status: 200}),
+    })
+    const deliver = vi.fn(async () => ({outcome: 'ok' as const, status: 200}))
+
+    await runOnce({
+      playbook: playbookWith(['q']), playbookDir: dir, now, ...p,
+      runtime, skillsMode: true, flowMaxParallel: 1,
+      ticketQueues: {q: target}, claimQueue, githubToken,
+      preflight: async () => ({
+        outcome: 'admit' as const, state: 'ready' as const, reason: 'ok', audit: [],
+        workflowDelivery: {executionPhase: 'autopilot' as const, attemptId: 'attempt-1', ticketCode: 'CYAU-1', deliver},
+      }),
+    })
+
+    // The session started, and no token reached it.
+    expect(seen.length).toBeGreaterThan(0)
+    expect(seen.every((session) => session.githubToken === undefined)).toBe(true)
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('permissions beyond the phase: administration:write'))
   })
 
   it('a take-over failure does not take down the tick and does not stay a silence', async () => {
