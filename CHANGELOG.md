@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.72.3] - 2026-12-14
+
+### Fixed
+
+- **Le note del piano restano suggerimenti.** Chi scrive il codice riceve le indicazioni del piano approvato. Alla rilettura arrivano separatamente i difetti da verificare.
+
 ## [0.72.2] - 2026-12-13
 
 ### Fixed
