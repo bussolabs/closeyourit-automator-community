@@ -1570,7 +1570,8 @@ async function commandFor(
       JSON.stringify({mcpServers: {}}),
     ],
     input: prompt,
-    env: {HOME: isolatedHome, CLAUDE_CONFIG_DIR: isolatedHome},
+    // Claude creates claude-{uid} during startup. Keep it inside the only writable directory.
+    env: {HOME: isolatedHome, CLAUDE_CONFIG_DIR: isolatedHome, CLAUDE_CODE_TMPDIR: isolatedHome, TMPDIR: isolatedHome},
     cwd: isolatedHome,
     cleanup: async () => {
       try {

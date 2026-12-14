@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.72.4] - 2026-12-14
+
+### Fixed
+
+- Claude usa la cartella privata della rilettura per i file temporanei. Può avviarsi anche con /tmp in sola lettura.
+
 ## [0.72.3] - 2026-12-14
 
 ### Fixed

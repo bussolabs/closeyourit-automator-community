@@ -2037,6 +2037,8 @@ describe('executeCrossReview', () => {
     expect(calls[0].args.join(' ')).not.toContain('diff --git a/a.ts b/a.ts')
     expect(calls[0].input).toContain('diff --git a/a.ts b/a.ts')
     expect(calls[0].cwd).not.toBe(claudeRequest.cwd)
+    expect(calls[0].env?.CLAUDE_CODE_TMPDIR).toBe(calls[0].cwd)
+    expect(calls[0].env?.TMPDIR).toBe(calls[0].cwd)
   })
 
   it('Claude is not started if its executable is not resolvable in the trusted PATH', async () => {
