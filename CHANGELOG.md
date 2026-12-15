@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.72.5] - 2026-12-15
+
+### Fixed
+
+- Se arrivano insieme un conflitto e correzioni di review o staging, la macchina integra main, applica le correzioni nel piano approvato e verifica il risultato complessivo (CYAU-378).
+
 ## [0.72.4] - 2026-12-14
 
 ### Fixed

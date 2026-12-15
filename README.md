@@ -7,6 +7,8 @@ in un **playbook YAML**. Gira come **servizio systemd utente persistente** e fa
 
 Casi d'uso tipici: triage ticket, report/digest periodici, audit/manutenzione dei repo, watchdog.
 
+Se il turno di codice riceve sia un conflitto sia correzioni di review o staging, integra prima main e poi corregge entro il piano approvato. Verifica il risultato complessivo. Senza rilievi resta il solo intervento di integrazione (CYAU-378).
+
 ## Requisiti di sistema
 
 - Linux `x86_64` o `arm64`, cgroup v2 e systemd `>=254` con user manager raggiungibile.
