@@ -94,8 +94,21 @@ function repositoryFromPrUrl(prUrl: string): string | null {
   return parts.length === 4 ? `${parts[0]}/${parts[1]}` : null
 }
 
+// Older projects do not declare remote CI checks. The proposal still has to match GitHub.
+export async function matchesOpenProposal(
+  input: Omit<RemoteGateInput, 'config'>, expectedSha: string, probe = defaultRemoteGateProbe(),
+): Promise<boolean> {
+  if (repositoryFromPrUrl(input.prUrl)?.toLowerCase() !== input.repository.trim().toLowerCase()) return false
+  try {
+    const snapshot = await probe.readPr(input.prUrl, input.cwd)
+    return !identityFailure(input, snapshot, await probe.localHead(input.cwd), expectedSha)
+  } catch {
+    return false
+  }
+}
+
 function identityFailure(
-  input: RemoteGateInput,
+  input: Omit<RemoteGateInput, 'config'>,
   snapshot: GitHubPrSnapshot,
   localHead: string,
   expectedSha = localHead,

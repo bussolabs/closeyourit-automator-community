@@ -1,6 +1,8 @@
 import {PlaybookSchema, type Playbook} from './schema'
-import {hasOperationalHostIdentity, type HostEntry, type Secrets} from './config'
+import {hasOperationalHostIdentity, secretCapabilities, type HostEntry, type Secrets} from './config'
 import {makeClient, type AutomatorClient, type HostCallResult} from './client'
+import {cyiAuthenticatedAsync} from './deps'
+import {CYI_AUTH_ENV} from './env-capabilities'
 import {recoverHostOperation} from './host-auth'
 import {loadVaultCredential} from './secure-credentials'
 import {type FetchFn} from './heartbeat'
@@ -117,9 +119,18 @@ export interface SyncResult {
 export interface SyncDeps {
   client: AutomatorClient
   hosts: HostMap
+  verifyAccess?: () => Promise<boolean>
   log?: (message: string) => void
 }
-export type SyncFn = () => Promise<SyncResult | null>
+export type SyncBlock = 'workspace-sync' | 'ticket-access'
+export function syncStop(action: SyncBlock) {
+  const reason = action === 'workspace-sync'
+    ? 'No project queues are mapped to this host. Check the local workspace mapping.'
+    : 'Ticket CLI access could not be verified. Claims paused until access returns.'
+  return {action, state: 'blocked', reason}
+}
+
+export type SyncFn = (report?: (action: SyncBlock) => void) => Promise<SyncResult | null>
 
 /** First operational pull with bounded recovery of the host-token 401 only. Reused by daemon/tick and the sync command. */
 export async function pullManifestWithRecovery(
@@ -156,7 +167,7 @@ export async function pullManifestWithRecovery(
 export function buildSync(deps: SyncDeps): SyncFn {
   const log = deps.log ?? (() => undefined)
 
-  return async () => {
+  return async report => {
     const manifest = await deps.client.getWorkspaceManifest()
     if (manifest === null) {
       log('sync: fetch del manifest fallito (best-effort, salto questa iterazione)')
@@ -171,6 +182,7 @@ export function buildSync(deps: SyncDeps): SyncFn {
     }
 
     if (Object.keys(actions).length === 0) {
+      report?.('workspace-sync')
       log('sync: nessuna coda da servire su questo host')
       return null
     }
@@ -181,6 +193,10 @@ export function buildSync(deps: SyncDeps): SyncFn {
       return null
     }
 
+    if (deps.verifyAccess && !await deps.verifyAccess().catch(() => false)) {
+      report?.('ticket-access')
+      return null
+    }
     return {playbook: parsed.data, authorizedCwds, ticketQueues}
   }
 }
@@ -193,6 +209,16 @@ export function makeSync(
   log?: (message: string) => void,
   fetchFn?: FetchFn,
   platform?: string,
+  verifyAccess = async (): Promise<boolean> => {
+    // Match the worker's CLI identity without passing unrelated service credentials to the probe.
+    const env: NodeJS.ProcessEnv = {}
+    for (const key of ['PATH', 'HOME', 'LANG', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'NODE_EXTRA_CA_CERTS']) {
+      if (process.env[key] !== undefined) env[key] = process.env[key]
+    }
+    const {cyiAuth} = secretCapabilities(secrets)
+    if (cyiAuth) env[CYI_AUTH_ENV] = cyiAuth
+    return cyiAuthenticatedAsync({env, timeoutMs: 10_000})
+  },
 ): SyncFn | undefined {
   if (!secrets.sync) return undefined
   // A sync configured but not yet authenticated stays defined to prevent the daemon from falling back to the
@@ -203,7 +229,7 @@ export function makeSync(
       return null
     }
   }
-  return async () => {
+  return async report => {
     const pulled = await pullManifestWithRecovery(secrets, log, fetchFn, undefined, platform)
 
     if (pulled.outcome !== 'ok') {
@@ -220,6 +246,6 @@ export function makeSync(
     if (!secrets.sync || !hasOperationalHostIdentity(secrets)) return null
     const activeClient = makeClient(secrets.sync, fetchFn, secrets.host.token)
     const client: AutomatorClient = {...activeClient, getWorkspaceManifest: async () => pulled.value}
-    return buildSync({client, hosts: secrets.hosts ?? {}, log})()
+    return buildSync({client, hosts: secrets.hosts ?? {}, log, verifyAccess})(report)
   }
 }

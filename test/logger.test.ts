@@ -2,7 +2,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import {afterAll, describe, expect, it} from 'vitest'
-import {appendLogFooter, boundedExcerpt, formatTimestamp, openLog, prune} from '../src/lib/logger'
+import {appendLogFooter, boundedExcerpt, formatTimestamp, LOG_LINE_STAMP, openLog, prune, stampLines} from '../src/lib/logger'
 import {UNPARSABLE_EXCERPT_CHARS} from '../src/lib/runner'
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-log-'))
@@ -18,6 +18,22 @@ describe('formatTimestamp', () => {
 })
 
 describe('openLog', () => {
+  it.each(['CERTIFICATE', 'PUBLIC KEY', 'PGP MESSAGE'])('persists output after %s immediately even beyond the ordered buffer cap', (label) => {
+    const log = openLog(subdir(), 'public-pem', new Date('2026-07-07T00:00:00.000Z'))
+    log.write(`-----BEGIN ${label}-----\npublic-data\n-----END ${label}-----\n`, 'stdout')
+    log.write('interleaved\n', 'stderr')
+    log.write(`${'x'.repeat(1024 * 1024)}\n`, 'stdout')
+    log.write('still-visible\n', 'stdout')
+    const content = fs.readFileSync(log.path, 'utf8')
+    expect(content).toContain(`-----BEGIN ${label}-----`)
+    expect(content).toContain('public-data')
+    expect(content).toContain('still-visible')
+    expect(content).not.toContain('[REDACTED]')
+    expect(content.indexOf('public-data')).toBeLessThan(content.indexOf('interleaved'))
+    expect(content.indexOf('interleaved')).toBeLessThan(content.indexOf('still-visible'))
+    log.flush()
+  })
+
   it('creates the <action>-<ts>.log file and writes header/body/footer', () => {
     const logDir = subdir()
     const now = new Date('2026-07-07T12:34:56.000Z')
@@ -32,6 +48,73 @@ describe('openLog', () => {
     expect(content).toContain('# azione: triage')
     expect(content).toContain('output riga')
     expect(content).toContain('# status: success')
+  })
+
+  // CYAU-292: the log bundle keeps or drops each line by its own time, so every line carries one.
+  it('stamps every non-empty line with the time it was written, across chunk boundaries', () => {
+    const logDir = subdir()
+    const now = new Date('2026-07-07T12:34:56.000Z')
+    const times = [
+      new Date('2026-07-07T12:34:56.000Z'),
+      new Date('2026-07-07T12:35:00.000Z'),
+      new Date('2026-07-07T12:36:00.000Z'),
+      new Date('2026-07-07T12:37:00.000Z'),
+      new Date('2026-07-07T12:38:00.000Z'),
+    ]
+    let tick = 0
+    const log = openLog(logDir, 'stamp', now, () => times[Math.min(tick++, times.length - 1)])
+    log.header({type: 'shell', command: 'echo x', cwd: '/tmp', start: now})
+    log.write('first ')
+    log.write('half\nsecond line\n')
+    log.write('third')
+    log.footer({status: 'success'})
+
+    const lines = fs.readFileSync(log.path, 'utf8').split('\n')
+    expect(lines[0]).toBe('2026-07-07T12:34:56.000Z # azione: stamp')
+    expect(lines).toContain('2026-07-07T12:35:00.000Z first half')
+    expect(lines).toContain('2026-07-07T12:36:00.000Z second line')
+    expect(lines).toContain('2026-07-07T12:37:00.000Z third')
+    expect(lines).toContain('2026-07-07T12:38:00.000Z # status: success')
+    for (const line of lines) {
+      if (line !== '') expect(line).toMatch(LOG_LINE_STAMP)
+    }
+  })
+
+  it('keeps acquisition times while secret fragments delay ordered output', () => {
+    let at = new Date('2026-07-07T12:00:00.000Z')
+    const log = openLog(subdir(), 'fragment-time', at, () => at)
+    log.write('ghp_abc', 'stdout')
+    at = new Date('2026-07-07T12:01:00.000Z')
+    log.write('interleaved\n', 'stderr')
+    at = new Date('2026-07-07T12:02:00.000Z')
+    log.write('defghijk\nnext\n', 'stdout')
+    log.flush()
+    const content = fs.readFileSync(log.path, 'utf8')
+    expect(content).toContain('2026-07-07T12:00:00.000Z [REDACTED]')
+    expect(content).toContain('2026-07-07T12:02:00.000Z next')
+    expect(content).not.toContain('abcdefghijk')
+  })
+
+  it('stampLines leaves empty lines alone and carries the line start between chunks', () => {
+    const at = new Date('2026-07-07T00:00:00.000Z')
+    expect(stampLines('a\n\nb', true, at)).toEqual({
+      text: '2026-07-07T00:00:00.000Z a\n\n2026-07-07T00:00:00.000Z b',
+      atLineStart: false,
+    })
+    expect(stampLines('tail\n', false, at)).toEqual({text: 'tail\n', atLineStart: true})
+    expect(stampLines('', true, at)).toEqual({text: '', atLineStart: true})
+  })
+
+  it('appendLogFooter stamps its lines too', () => {
+    const logDir = subdir()
+    const log = openLog(logDir, 'late', new Date('2026-07-07T00:00:00.000Z'))
+    log.write('no newline at the end')
+    log.flush()
+    expect(appendLogFooter(log.path, {delivery: 'ok'})).toBe(true)
+    const lines = fs.readFileSync(log.path, 'utf8').split('\n').filter((line) => line !== '')
+    expect(lines).toHaveLength(2)
+    for (const line of lines) expect(line).toMatch(LOG_LINE_STAMP)
+    expect(lines[1]).toMatch(/ # delivery: ok$/)
   })
 
   // CYAU-105: `runAction` writes the footer as soon as the process ends, so BEFORE the runner knows whether the

@@ -4,7 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import {isManagedSecretEnv} from './env-capabilities'
 import {SANDBOX_DENIED_READ_PATHS} from './guardrails'
-import {acquire, release} from './lock'
+import {acquire} from './lock'
 import {configDir, dataDir, stateDir} from './paths'
 import {
   createStrongContainmentBackend,
@@ -646,6 +646,7 @@ export interface DefaultEmulatorIoOptions {
 
 export function defaultEmulatorIo(options: DefaultEmulatorIoOptions = {}): EmulatorIo {
   const lock = emulatorLockPath()
+  let hold: ReturnType<typeof acquire> = false
   const procs: ProcessLayer = {
     spawn: options.spawn ?? ((cmd, args, spawnOptions) => nodeSpawn(cmd, args, spawnOptions)),
     kill: options.kill ?? killGroup,
@@ -716,8 +717,13 @@ export function defaultEmulatorIo(options: DefaultEmulatorIoOptions = {}): Emula
       return fs.realpathSync(dir)
     },
     removeScratch: (dir) => fs.rmSync(dir, {recursive: true, force: true}),
-    acquireLock: () => acquire(lock, 'emulator-test'),
-    releaseLock: () => release(lock),
+    acquireLock: () => {
+      const next = acquire(lock, 'emulator-test')
+      if (!next) return false
+      hold = next
+      return true
+    },
+    releaseLock: () => { if (hold) hold.release() },
   }
 }
 

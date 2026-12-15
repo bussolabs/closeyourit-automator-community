@@ -8,6 +8,7 @@ import List from '../src/commands/list'
 import RunCommand from '../src/commands/run'
 import TickCommand from '../src/commands/tick'
 import Logs from '../src/commands/logs'
+import {LOG_LINE_STAMP} from '../src/lib/logger'
 import {run, runCaptured, runExpectingExit} from './helpers/command'
 import {loadState, saveState, updateAction} from '../src/lib/state'
 import {updateDrainPath} from '../src/lib/paths'
@@ -215,6 +216,14 @@ describe('logs', () => {
     const result = (await run(Logs, ['hello'])) as {content: string; file: string | null}
     expect(result.file).not.toBeNull()
     expect(result.content).toContain('echo ok')
+  })
+
+  // CYAU-292: every line now starts with its own time; the command shows the log as before.
+  it('shows the stamped log as it is, every line with its time', async () => {
+    await run(Run, ['hello'])
+    const result = (await run(Logs, ['hello'])) as {content: string}
+    expect(result.content).toContain('echo ok')
+    for (const line of result.content.split('\n')) if (line !== '') expect(line).toMatch(LOG_LINE_STAMP)
   })
 })
 

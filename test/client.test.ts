@@ -899,6 +899,13 @@ describe('reportAttemptFailure', () => {
     expect(JSON.parse(String(calls[0].opts.body))).toEqual({reason: 'worktree is dirty'})
   })
 
+  it('transports the proposal separately from the technical failure reason', async () => {
+    const {fn, calls} = fakeFetch({ok: true, status: 200})
+    const pending = {head_sha: 'a'.repeat(40), snapshot_digest: 'before', plan_version: 3, result: {state: 'delivered'}}
+    await makeClient(cfg, fn, 'cyi_ah_host').reportAttemptFailure('at/1', 'interrupted', pending)
+    expect(JSON.parse(String(calls[0].opts.body))).toEqual({reason: 'interrupted', pending_review: pending})
+  })
+
   it('is best-effort: a refusal is false, never an exception', async () => {
     const {fn} = fakeFetch({ok: false, status: 409})
     await expect(makeClient(cfg, fn, 'cyi_ah_host').reportAttemptFailure('at/1', 'x')).resolves.toBe(false)

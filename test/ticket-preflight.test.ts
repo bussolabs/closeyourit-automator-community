@@ -513,7 +513,7 @@ describe('buildTicketPreflight — wiring operativo daemon/tick', () => {
       // Host-first (CYAU-87 + PIVOT): the worktree runtime is decided by the PHASE (autopilot → claude headless),
       // not by the materialized action; the phase workspace-write sandbox is the worktree prepared here.
       runId: 'run-1', project: 'CYAU', ticket: 'CYAU-34', repository: 'closeyourit/automator', runtime: 'claude',
-      base: 'origin/main', requirements: expect.stringContaining('CYAU-34'), signal: undefined,
+      base: 'origin/main', requirements: expect.stringContaining('CYAU-34'), signal: undefined, testerCriteria: [],
       // CYAU-172 — the phase comes from the queue, so the server decides the outcome: the skill has already
       // run the project checks and the server has already accepted the delivery. Without this, the
       // local cycle redid a check it cannot run and declared a successful job broken,
@@ -996,11 +996,20 @@ describe('buildTicketPreflight — wiring operativo daemon/tick', () => {
     }])
   })
 
-  it('skill-mode: a NON-approved plan is not presented as an approved spec', async () => {
+  it('passes pending work only for an unchanged plan without correction instructions', async () => {
+    const pending_review = {plan_version: approvedPlan.version, snapshot_digest: 'snapshot-1', head_sha: 'a'.repeat(40), result: {}}
+    const run = (extra: object) => autopilotPreflight(approvedPlan, {pending_review, ...extra})('worker', claudeAction, queueContext)
+    expect((await run({})).workflowDelivery?.reviewContext?.pending).toEqual(pending_review)
+    expect((await run({conflict_resolution: true})).workflowDelivery?.reviewContext?.pending).toBeUndefined()
+    expect((await run({rework: {phase: 'autopilot', findings: [{severity: 'major', title: 'Update', detail: 'Fix'}]}})).workflowDelivery?.reviewContext?.pending).toBeUndefined()
+  })
+
+  it('skill-mode: the frozen plan reaches the writer even without an approval timestamp', async () => {
     const {approved_at: _at, approved_by: _by, ...pending} = approvedPlan
     const result = await autopilotPreflight(pending)('worker', claudeAction, queueContext)
     expect(result.outcome).toBe('admit')
-    expect(result.action?.run ?? '').not.toContain('Piano approvato dal CTO')
+    expect(result.action?.run ?? '').toContain('Piano approvato dal CTO')
+    expect(result.action?.run ?? '').toContain('Estrarre il composable')
   })
 
   // CYAU-298 — the images attached to the ticket are downloaded by the machine before the session, and the session is
@@ -1087,7 +1096,7 @@ describe('buildTicketPreflight — wiring operativo daemon/tick', () => {
     expect(result.action?.run ?? '').not.toContain('Immagini allegate')
   })
 
-  it('skill-mode: the images reach the session even without an approved plan', async () => {
+  it('skill-mode: the images reach the session with a frozen plan lacking a timestamp', async () => {
     const {approved_at: _at, approved_by: _by, ...pending} = approvedPlan
     const ticketImages = async () => downloaded
     const result = await autopilotPreflight(pending, {}, fakeTicketCycle(), {}, {ticketImages})('worker', claudeAction, queueContext)
@@ -2462,14 +2471,14 @@ describe('buildTicketPreflight — wiring operativo daemon/tick', () => {
     // session. Tying it to the approved plan section would mean that a missing `approved_at`
     // in the payload is enough for the gate to say yes and the session to work without limit: a check that
     // declares one guarantee and verifies a weaker one.
-    it('the constraint arrives even when the plan section is not composed', async () => {
+    it('the frozen plan and scope arrive together without an approval timestamp', async () => {
       const result = await preflightCon({
         current_plan: {...queueCandidate.workflow.current_plan, approved_at: null},
       })
 
       expect(result.outcome).toBe('admit')
       const run = String(result.action?.run ?? '')
-      expect(run).not.toContain('# Piano approvato dal CTO')
+      expect(run).toContain('# Piano approvato dal CTO (v2)')
       expect(run).toContain('# Vincolo di scope')
     })
 

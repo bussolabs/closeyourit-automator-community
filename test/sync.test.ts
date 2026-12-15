@@ -143,6 +143,28 @@ describe('buildSync', () => {
     expect(await buildSync({client: fakeClient(null), hosts})()).toBeNull()
   })
 
+  it('distinguishes an empty assignment from an unavailable server', async () => {
+    const report = vi.fn()
+    for (const data of [null, manifest([entry('CYI')]), manifest([]), manifest([entry('NOPE')])]) {
+      await buildSync({client: fakeClient(data), hosts})(report)
+    }
+    expect(report).toHaveBeenCalledTimes(2)
+  })
+
+  it('withholds every queue until a fresh ticket access check succeeds', async () => {
+    let calls = 0
+    const sync = buildSync({
+      client: fakeClient(manifest([entry('CYI')])), hosts,
+      verifyAccess: async () => ++calls === 3,
+    })
+    const blocked: string[] = []
+    const report = (action: string) => { blocked.push(action) }
+    expect(await sync(report)).toBeNull()
+    expect(await sync(report)).toBeNull()
+    expect((await sync(report))?.ticketQueues).toBeDefined()
+    expect(blocked).toEqual(['ticket-access', 'ticket-access'])
+  })
+
   it('no project mapped on this host → null', async () => {
     expect(await buildSync({client: fakeClient(manifest([entry('NOPE')])), hosts})()).toBeNull()
   })
@@ -171,7 +193,7 @@ describe('makeSync', () => {
   it('defined if sync is present and uses the injected fetch', async () => {
     const fn = vi.fn(async () => ({ok: true, json: async () => ({data: manifest([entry('CYI')])})}) as unknown as Response)
     const secrets: Secrets = {sync: {}, host: {id: 'h1', token: 'cyi_ah_host'}, hosts}
-    const sync = makeSync(secrets, undefined, fn as unknown as typeof globalThis.fetch)
+    const sync = makeSync(secrets, undefined, fn as unknown as typeof globalThis.fetch, undefined, async () => true)
     expect(sync).toBeDefined()
     const synced = await sync!()
     expect(synced).not.toBeNull()
@@ -198,7 +220,7 @@ describe('makeSync', () => {
         {ok: true, status: 200, json: {data: {id: 'h1', token: 'cyi_ah_new'}}},
         {ok: true, status: 200, json: {data: manifest([entry('CYI')])}},
       ])
-      const sync = makeSync(loadSecrets(), undefined, fn, 'linux')
+      const sync = makeSync(loadSecrets(), undefined, fn, 'linux', async () => true)
 
       await expect(sync!()).resolves.not.toBeNull()
       expect(calls.map((call) => call.url)).toEqual([

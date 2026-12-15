@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [0.73.1] - 2026-12-15
+
+### Fixed
+
+- La copia pubblica supera il controllo sui delimitatori usati nei test dei log. Le regole di scansione restano attive su tutti i file (CYAU-379).
+
+## [0.73.0] - 2026-12-15
+
+### Fixed
+
+- Se la revisione si interrompe, un’altra macchina può riprenderla dalla proposta già scritta. Ricontrolla piano, ticket, commit e proposta GitHub e ripete le verifiche prima della consegna (CYAU-272).
+
+- Prima di prendere ticket, la macchina verifica l’accesso alla CLI. Se la verifica fallisce, segnala il problema al monitor e sospende le code fino al ripristino dell’accesso (CYAU-337).
+
+- Se una macchina non serve alcuna coda, avvisa il monitor e smette di prendere revisioni e voti. Riparte quando torna disponibile almeno un progetto (CYAU-341).
+
+- Dopo un arresto il demone riconosce i turni abbandonati anche se il sistema riusa un numero di processo. Ogni giro saltato lascia una traccia. Gli aggiornamenti aspettano se il turno è attivo o non verificabile (CYAU-313).
+
+### Added
+
+- Il comando doctor prepara fino a 4 MB di log del ticket degli ultimi 30 minuti. Mostra le righe ripulite, la destinazione e le omissioni. Allega il contenuto verificato solo dopo una conferma esplicita (CYAU-292).
+
 ## [0.72.5] - 2026-12-15
 
 ### Fixed

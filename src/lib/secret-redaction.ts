@@ -44,7 +44,7 @@ export const CREDENTIAL_SECRET_PATTERNS: readonly SecretPattern[] = [
   // group is optional, so a truncated block without END still makes at least the header disappear.
   {
     name: 'chiave privata PEM',
-    regex: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----)?/,
+    regex: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/,
   },
   {name: 'AWS access key id', regex: /\bAKIA[0-9A-Z]{16}\b/},
   {name: 'Google API key', regex: /\bAIza[0-9A-Za-z_-]{35}\b/},
@@ -191,8 +191,26 @@ function canStartAtBoundary(prefix: string, before: string): boolean {
   return prefix === 'cyi_' ? !/[A-Za-z0-9]/.test(before) : !/[A-Za-z0-9_]/.test(before)
 }
 
-function earliestOpenSecret(text: string, previous: string): number | null {
+function earliestOpenSecret(text: string, previous: string, holdPemFragments = true): number | null {
   let earliest = text.length
+  let closedThrough = 0
+  for (const match of text.matchAll(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY/g)) {
+    const pem = match.index
+    const pemEnd = /-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----/.exec(text.slice(pem))
+    if (!pemEnd) earliest = Math.min(earliest, pem)
+    else closedThrough = pem + pemEnd.index + pemEnd[0].length
+  }
+  // Only an unfinished header can still become a private key. Completed public PEM
+  // headers must never hold subsequent output waiting for a private-key terminator.
+  if (holdPemFragments) {
+    const partialHeader = /-----BEGIN (?:[A-Z0-9]+ )*[A-Z0-9]*$/.exec(text)
+    if (partialHeader) earliest = Math.min(earliest, partialHeader.index)
+  }
+  for (let length = 1; holdPemFragments && length < '-----BEGIN '.length; length++) {
+    if (text.length - length >= closedThrough && text.endsWith('-----BEGIN '.slice(0, length))) {
+      earliest = Math.min(earliest, text.length - length)
+    }
+  }
 
   // A token can have arbitrary length: if it reaches the chunk edge, hold back the whole candidate
   // until a delimiter appears or until flush() declares the stream finished.
@@ -253,10 +271,11 @@ export interface StreamingSecretRedactor {
 }
 
 /** Stateful redactor for a single arbitrarily split stream; independent streams require distinct instances. */
-export function createStreamingSecretRedactor(): StreamingSecretRedactor {
+export function createStreamingSecretRedactor(holdPemFragments = true): StreamingSecretRedactor {
   let pending = ''
   let previous = ''
-  let suppression: 'token' | 'line' | null = null
+  let suppression: 'token' | 'line' | 'pem' | null = null
+  let pemTail = ''
 
   const redactWithContext = (raw: string): string => {
     const safe = redactSecretsWithLeftContext(raw, previous)
@@ -264,14 +283,23 @@ export function createStreamingSecretRedactor(): StreamingSecretRedactor {
     return safe
   }
 
-  const suppressionFor = (raw: string): 'token' | 'line' => {
+  const suppressionFor = (raw: string): 'token' | 'line' | 'pem' => {
+    if (raw.startsWith('-----') || '-----BEGIN '.startsWith(raw)) return 'pem'
     const tokenPrefixes = STREAM_PREFIXES.slice(0, TOKEN_STREAM_PREFIX_COUNT)
     return tokenPrefixes.some((prefix) => prefix.startsWith(raw) || raw.startsWith(prefix)) ? 'token' : 'line'
   }
 
   const consumeSuppressed = (chunk: string): string => {
     if (suppression === null || chunk === '') return chunk
-    const boundary = suppression === 'token' ? chunk.search(/[^A-Za-z0-9_-]/) : chunk.search(/[\r\n]/)
+    if (suppression === 'pem') {
+      const combined = pemTail + chunk
+      const end = /-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----/.exec(combined)
+      if (!end) { pemTail = combined.slice(-128); return '' }
+      pemTail = ''
+      suppression = null
+      return combined.slice(end.index + end[0].length)
+    }
+    const boundary = suppression === 'token' ? chunk.search(/[^A-Za-z0-9_.-]/) : chunk.search(/[\r\n]/)
     if (boundary < 0) {
       previous = chunk.at(-1) ?? previous
       return ''
@@ -286,7 +314,7 @@ export function createStreamingSecretRedactor(): StreamingSecretRedactor {
       const remaining = consumeSuppressed(chunk)
       if (remaining === '') return ''
       pending += remaining
-      const carryStart = earliestOpenSecret(pending, previous)
+      const carryStart = earliestOpenSecret(pending, previous, holdPemFragments)
       if (carryStart === null) {
         const safe = redactWithContext(pending)
         pending = ''
@@ -325,6 +353,23 @@ export function createStreamingSecretRedactor(): StreamingSecretRedactor {
  * conservatively treated as a secret, instead of being made harmless by the cut itself.
  */
 export function redactSecretsAtTruncation(text: string): string {
-  const redactor = createStreamingSecretRedactor()
+  // A cut does not turn a dash or a generic PEM opener into a private key. Stream
+  // fragments are held only while more bytes can arrive and disambiguate them.
+  const redactor = createStreamingSecretRedactor(false)
   return `${redactor.write(text)}${redactor.forceRedactPending()}`
+}
+
+/** Export lines conservatively, retaining PEM state even for lines outside the selected time window. */
+export function createDiagnosticLineRedactor(): (line: string) => string {
+  let privateKey = false
+  return (line) => {
+    const begin = line.search(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY/)
+    if (privateKey || begin >= 0) {
+      const end = /-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----/.exec(line)
+      const prefix = privateKey ? '' : line.slice(0, begin)
+      privateKey = !end
+      return `${redactSecretsAtTruncation(prefix)}[REDACTED]${end ? redactSecretsAtTruncation(line.slice(end.index + end[0].length)) : ''}`
+    }
+    return redactSecretsAtTruncation(line)
+  }
 }

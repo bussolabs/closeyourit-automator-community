@@ -71,7 +71,14 @@
     },
     {"name": "uninstall", "description": "Disabilita e rimuove la unit systemd utente."},
     {"name": "status", "description": "Mostra lo stato del servizio (installato / in esecuzione / pid)."},
-    {"name": "doctor", "description": "Verifica le CLI necessarie (mise/node/pnpm/cyi/claude/codex/gh)."},
+    {
+      "name": "doctor",
+      "description": "Verifica le CLI necessarie (mise/node/pnpm/cyi/claude/codex/gh).",
+      "options": [
+        {"name": "--log-bundle", "description": "Pacchetto degli ultimi 30 minuti di log di un ticket, ripulito ed entro 4000000 byte: anteprima completa, poi allegato solo dopo conferma scritta."},
+        {"name": "--project", "description": "Progetto esplicito, obbligatorio con --log-bundle e coerente col prefisso del ticket."}
+      ]
+    },
     {
       "name": "setup",
       "description": "Installa (idempotente) le CLI mancanti sul sistema Linux corrente.",

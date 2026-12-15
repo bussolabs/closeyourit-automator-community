@@ -9,6 +9,26 @@ Casi d'uso tipici: triage ticket, report/digest periodici, audit/manutenzione de
 
 Se il turno di codice riceve sia un conflitto sia correzioni di review o staging, integra prima main e poi corregge entro il piano approvato. Verifica il risultato complessivo. Senza rilievi resta il solo intervento di integrazione (CYAU-378).
 
+Il turno è riservato da una cartella `tick.lock` con un marcatore univoco. Su Linux il controllo
+considera sia l'avvio del sistema sia quello del processo. Un vecchio file con il solo PID resta
+valido finché quel processo risulta vivo. Se il turno è illeggibile, l'aggiornamento resta fermo.
+Il registro del demone segnala i giri saltati per un turno già occupato.
+
+Se il server risponde ma nessun progetto ha una coda locale, il demone segnala il blocco
+`workspace-sync` al monitor e sospende anche le revisioni e i voti. Il blocco resta attivo
+fino a una sincronizzazione valida con almeno una coda. Un errore di rete da solo non lo attiva.
+
+Prima di avviare un giro sulle code sincronizzate, il demone e il comando tick verificano
+l'accesso con `cyi whoami`. Se la verifica fallisce o supera 10 secondi, il monitor riceve
+`ticket-access` e la macchina riprova al prossimo giro senza prendere ticket.
+
+Se la revisione si interrompe per un problema tecnico, la macchina conserva sul server
+la proposta da rivedere. Entro sette giorni una macchina anche diversa può ripartire dalla
+revisione se piano, ticket, repository, ramo e commit corrispondono. La copia deve essere
+pulita e senza conflitti. Le correzioni richieste hanno precedenza. La revisione del codice
+e i controlli previsti dal progetto restano obbligatori. Serve un server con supporto a
+`pending_review`. Le consegne precedenti a questo aggiornamento non hanno il dato salvato.
+
 ## Requisiti di sistema
 
 - Linux `x86_64` o `arm64`, cgroup v2 e systemd `>=254` con user manager raggiungibile.
@@ -166,6 +186,48 @@ massimo 30 minuti, manda un battito ridotto con `hang.state = hung`; oltre, la m
 ripresa, o al riavvio dopo un'uccisione, il battito successivo porta una volta sola durata e ripresa. `automator doctor`
 mostra l'ultimo blocco registrato (`Last hang: …`, campo `lastHang` in `--json`) fino al riavvio successivo.
 
+Per far vedere i log di una lavorazione a chi non ha accesso alla macchina c'è il **pacchetto di log** (CYAU-292):
+
+```sh
+automator doctor --log-bundle CYAU-292 --project CYAU
+```
+
+- Ogni riga dei log delle lavorazioni comincia con il proprio orario (`2026-11-05T10:00:00.000Z …`); `automator logs`
+  li mostra come prima.
+- Il pacchetto prende solo le righe degli **ultimi 30 minuti**, riga per riga: dai log del ticket
+  (`<azione>-<TICKET>-<timestamp>.log`), compresi quelli del tester e della revisione con suffissi
+  `<TICKET>tester` e `<TICKET>review`. Eventi di sessione e journal comune sono esclusi per non includere
+  altre lavorazioni. Si leggono progressivamente solo file regolari locali, senza collegamenti simbolici o fisici.
+  Restano fuori anche le righe datate dopo l'avvio della raccolta
+  (un orologio corretto all'indietro). Le righe senza orario, scritte prima di questa versione, restano fuori e il
+  pacchetto dice quante sono. Le righe con lo stesso orario, come uno stack trace, restano nell'ordine in cui sono
+  state scritte.
+- Ogni riga è ripulita prima dell'anteprima: prima i segreti (la stessa redazione dei log), poi nome della macchina,
+  `machine-id`, impronta e id con cui la macchina si registra, indirizzi IPv4, IPv6 e MAC. Al loro posto restano
+  segnaposto come `[HOSTNAME]` e `[IP]`.
+- Il pacchetto pesa al massimo **4.000.000 byte**, intestazione compresa: oltre, restano le righe più recenti e l'intestazione dichiara il taglio. Ha
+  un codice casuale (mai quello della macchina) e sta in `log-bundles/` nello state dir, leggibile solo dal proprietario.
+- Il progetto è obbligatorio e deve coincidere con il prefisso del ticket: è un controllo locale, prima
+  dell'anteprima, senza interrogare servizi remoti. Esistenza e autorizzazione del ticket sono controllate dal
+  server all'invio. L'allegato sarà visibile a chi ha accesso agli allegati del ticket: il comando non conosce
+  offline l'elenco delle persone. Verifica nella destinazione che tale accesso sia appropriato prima di confermare.
+- Il comando mostra destinazione, dimensione e **contenuto completo**, poi chiede di scrivere `send`. Solo allora, e solo se il file è ancora
+  identico a quello mostrato, lo allega al ticket con `cyi tickets attach`, passandogli i byte appena verificati
+  su `/dev/stdin` e non un percorso che altri processi possano sostituire: il file, dopo il controllo, non viene più
+  riletto. L'allegato si chiama `stdin`; il codice del pacchetto è nella sua intestazione. Qualunque altra risposta non invia
+  niente. Senza un terminale, o con `--json`, il comando non invia e chiede una conferma esplicita
+  (`C409-LOGBUNDLE-002`). Risposta vuota, fine input e interruzione annullano l'invio.
+  Se non ci sono righe recenti valide, il comando mostra le omissioni e termina senza chiedere conferma.
+  Se l'invio fallisce, il pacchetto resta nella cartella privata `log-bundles/`. Negli altri casi si cancella.
+  I log originali restano sulla macchina.
+- La pulizia riconosce forme di credenziali e identificativi noti, comprese chiavi private multilinea e
+  frammenti di token; certificati, chiavi pubbliche e semplici trattini finali non sono trattati come chiavi private.
+  Non garantisce di identificare un segreto arbitrario o un nome macchina storico non noto.
+  Leggi l'intera anteprima e rifiuta se contiene dati sensibili. Le righe oltre 256 KiB e il resto della loro
+  sorgente vengono omessi per non esportare continuazioni di segreti tagliati. Omissioni e raccolte vuote sono dichiarate.
+  L'invio scade dopo 120 secondi: se fallisce, l'esito remoto può essere incerto; controlla il ticket prima
+  di riprovare. Ogni tentativo richiede una nuova anteprima e un nuovo consenso.
+
 ### 4. Playbook
 
 Parti da `playbook.example.yml`. Ogni azione ha `schedule` + `type` (`claude`|`codex`|`shell`) + `run`.
@@ -294,7 +356,7 @@ separato, interrotto alla scadenza). L'avviso non blocca la macchina.
 | `tick [--dry-run]` | Una iterazione (usata dal servizio) |
 | `daemon [--interval N]` | Loop persistente |
 | `install` / `uninstall` / `status` | Gestione servizio systemd utente |
-| `doctor` | Verifica le CLI necessarie |
+| `doctor [--log-bundle TICKET --project PROJECT]` | Verifica le CLI necessarie; con `--log-bundle` prepara il pacchetto di log del ticket e lo allega solo dopo anteprima completa e conferma scritta |
 | `setup [--dry-run] [--optional]` | Installa le CLI mancanti |
 | `update [--target-version V] [--server-version V] [--migrate-service] [--skip-service-preflight] [--dry-run]` | Aggiorna atomicamente; `--migrate-service` converte esplicitamente una unit checkout legacy con journal e rollback; `--skip-service-preflight` è il recovery da controlli di avvio difettosi (aggiorna i soli byte, poi va rieseguito `update`) |
 | `link [dir...] [--dry-run]` | Rileva i checkout dai remote Git e collega i progetti con corrispondenza univoca alla mappa host |

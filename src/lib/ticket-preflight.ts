@@ -1,3 +1,4 @@
+import {matchesOpenProposal} from './remote-quality-gate'
 import {browserCriteria, browserTesterDelivery} from './browser-tester'
 import {testerCriteria, testerEnabled} from './tester'
 import {spawnSync} from 'node:child_process'
@@ -14,6 +15,7 @@ import {
   type LiveEventsSendResult,
   makeClient,
   makeTicketFilesClient,
+  type PendingReview,
   type PlanDone,
   type QueueDeferralReason,
   type TicketQueueCandidate,
@@ -211,7 +213,7 @@ export type TicketLeaseAcquireResult =
   | {outcome: 'acquired'; runId: string; lease: ActionExecutionLease; attemptId?: string;
       deliverAttempt?: (payload: AttemptDelivery) => Promise<AttemptDeliveryResult>;
       // Says on the attempt why the machine leaves the ticket without delivering. Best-effort.
-      reportFailure?: (reason: string) => Promise<void>;
+      reportFailure?: (reason: string, pending?: PendingReview) => Promise<void>;
       sendLiveEvents?: (records: LiveRecord[]) => Promise<LiveEventsSendResult>;
       // Host-first (CYAU-87): the authoritative phase + the profile fingerprint signed in the post-claim lease, for the
       // DRIFT-CHECK (twin ↔ server) before running the skill.
@@ -905,7 +907,7 @@ function queueCandidateToTicket(candidate: ClaimedTicketCandidate, cwd: string):
   // that constraint must reach the session, period. Attaching it only to the approved plan section
   // would mean that a missing `approved_at` in the payload is enough for the gate to say yes and the session
   // to work without a limit — that is, a check that declares a guarantee and verifies a weaker one.
-  const planSection = currentPlan && text(currentPlan.approved_at) ? composeApprovedPlan(currentPlan) : undefined
+  const planSection = currentPlan && (text(currentPlan.approved_at) || (frozenScope && candidate.workflow.execution_phase === 'autopilot')) ? composeApprovedPlan(currentPlan) : undefined
   const scopeSection = frozenScope ? composeFrozenScope(frozenScope, text(candidate.workflow?.execution_phase)) : undefined
   const approvedPlan = [planSection, scopeSection].filter(Boolean).join('\n\n') || undefined
   const automationContext = currentPlan && !approvedPlan ? [
@@ -1255,8 +1257,8 @@ export function makeTicketLeaseProvider(secrets: Secrets, options: TicketLeasePr
           const current = client()
           return current ? current.sendLiveEvents(remote.attempt_id!, records) : {outcome: 'unavailable' as const}
         },
-        reportFailure: async (reason: string) => {
-          await client()?.reportAttemptFailure(remote.attempt_id!, reason)
+        reportFailure: async (reason: string, pending?: PendingReview) => {
+          await client()?.reportAttemptFailure(remote.attempt_id!, reason, ...(pending ? [pending] : []))
         },
       } : {}),
       lease: {
@@ -1549,6 +1551,7 @@ export function buildTicketPreflight(options: BuildTicketPreflightOptions): Acti
       // CYAU-177 — the constraint decided by the approval, resolved ONCE from the candidate and reused:
       // by the gate that decides whether the phase can start and by the trusted prompt section. Resolving it twice
       // would mean being able to stop on one constraint and work on another.
+      let reviewContext: WorkflowDelivery['reviewContext']
       let frozenScope: FrozenScope | null = null
       // Skill VALIDATED pre-claim (host-first guard), pinned here and used by composeEnrichedAction without a re-check.
       let queueSkill: ReturnType<typeof composeSkillInvocation> | undefined
@@ -1598,6 +1601,13 @@ export function buildTicketPreflight(options: BuildTicketPreflightOptions): Acti
           candidate = queued.candidate
         }
         frozenScope = frozenScopeFrom(candidate.workflow)
+        const wf = candidate.workflow
+        if (frozenScope && wf.execution_phase === 'autopilot' && wf.current_plan && wf.snapshot_digest) {
+          reviewContext = {
+            planVersion: wf.current_plan.version, snapshot: wf.snapshot_digest,
+            ...(!wf.rework && !wf.conflict_resolution ? {pending: wf.pending_review} : {}),
+          }
+        }
         if (candidate.project.key.toLowerCase() !== queueTarget.projectKey.toLowerCase() ||
           candidate.project.repo.toLowerCase() !== queueTarget.repository.toLowerCase()) {
           const reason = 'snapshot coda ticket fuori dal progetto/repository attestato (fail-closed)'
@@ -2008,10 +2018,17 @@ export function buildTicketPreflight(options: BuildTicketPreflightOptions): Acti
             // CYRA-876: only autopilot delivers a PR. The closers deliver a merge and a tag, so the PR check
             // (and the draft promotion after it) rejected every successful release.
             const deliversPr = phase === 'autopilot'
+            const workingCopy = ticketRun
+            if (reviewContext && workingCopy) {
+              reviewContext.matches = (prUrl, sha) => matchesOpenProposal({
+                cwd: workingCopy.authorizedCwd, branch: workingCopy.branch, repository, prUrl,
+              }, sha)
+            }
             workflowDelivery = {
               executionPhase: phase!,
               attemptId: acquired.attemptId,
               ticketCode: ticket.code,
+              ...(reviewContext ? {reviewContext: {...reviewContext, base}} : {}),
               reviewMode: acquired.reviewMode ?? 'cross',
               ...(acquired.reviewer ? {reviewer: acquired.reviewer} : {}),
               ...(acquired.reviewerModel ? {reviewerModel: acquired.reviewerModel} : {}),
@@ -2325,8 +2342,8 @@ export function makeQueueClaimer(
           released = true
           await api.releaseLease(buildReleaseRequest({ticket: result.lease.ticket, hostId, runId})).catch(() => false)
         },
-        async reportFailure(reason: string) {
-          await api.reportAttemptFailure(result.lease.attempt_id, reason).catch(() => false)
+        async reportFailure(reason: string, pending?: PendingReview) {
+          await api.reportAttemptFailure(result.lease.attempt_id, reason, ...(pending ? [pending] : [])).catch(() => false)
         },
       },
     }

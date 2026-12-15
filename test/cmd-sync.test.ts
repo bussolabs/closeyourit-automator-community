@@ -3,6 +3,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import Sync from '../src/commands/sync'
+import * as deps from '../src/lib/deps'
 import TickCommand from '../src/commands/tick'
 import {loadSecrets, saveSecrets} from '../src/lib/config'
 import {runCaptured, runExpectingExit} from './helpers/command'
@@ -40,6 +41,7 @@ beforeEach(() => {
 
 afterEach(() => {
   process.env = {...savedEnv}
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   fs.rmSync(dir, {recursive: true, force: true})
 })
@@ -111,10 +113,13 @@ describe('tick with sync', () => {
     process.env.AUTOMATOR_STATE_DIR = dir
     saveSecrets({sync: {orgToken: 'cyi_a_x'}, host: {id: 'h1', token: 'cyi_ah_host'}, hosts: {CYI: {cwd: '/repos/cyi'}}})
     stubFetch({ok: true, json: {data: manifest}})
+    // This test checks queue materialization independently of the developer's CLI session.
+    const access = vi.spyOn(deps, 'cyiAuthenticatedAsync').mockResolvedValue(true)
     const {result} = await runCaptured(Tick, [])
     const tick = result as {skipped: boolean; preflightStopped: Array<{name: string; state: string}>}
     // Full host-first chain: manifest → sentinel of the mapped project → queue preflight. Without a
     // claimable candidate the preflight stops fail-closed, which is exactly what it must do.
+    expect(access).toHaveBeenCalledOnce()
     expect(tick.skipped).toBe(false)
     expect(tick.preflightStopped.map((entry) => entry.name)).toEqual(['cyi'])
     expect(tick.preflightStopped[0].state).toBe('blocked')

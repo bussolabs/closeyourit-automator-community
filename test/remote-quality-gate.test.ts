@@ -1,6 +1,7 @@
 import {describe, expect, it, vi} from 'vitest'
 import {
   finalizeRemoteQualityGate,
+  matchesOpenProposal,
   verifyRemoteQualityGate,
   type GitHubCheck,
   type RemoteGateProbe,
@@ -221,5 +222,18 @@ describe('remote quality gate — PR and CI attestation on the delivered SHA', (
     const p = probe({markReady: vi.fn(async () => { throw new Error('GitHub non disponibile') })})
     const result = await finalizeRemoteQualityGate(input, sha, {probe: p})
     expect(result).toMatchObject({status: 'unavailable', pendingChecks: []})
+  })
+})
+
+describe('proposal identity before resuming a review', () => {
+  it('requires an open proposal on the exact repository, branch and commit', async () => {
+    expect(await matchesOpenProposal(input, sha, probe())).toBe(true)
+    for (const change of [{state: 'CLOSED'}, {headRefName: 'other'}, {headRefOid: 'b'.repeat(40)}, {url: prUrl + '0'}]) {
+      expect(await matchesOpenProposal(input, sha, probe({readPr: async () => ({...basePr, ...change})}))).toBe(false)
+    }
+    const remote = probe()
+    expect(await matchesOpenProposal({...input, repository: 'other/project'}, sha, remote)).toBe(false)
+    expect(remote.readPr).not.toHaveBeenCalled()
+    expect(await matchesOpenProposal(input, sha, probe({readPr: async () => { throw new Error('offline') }}))).toBe(false)
   })
 })

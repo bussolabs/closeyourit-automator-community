@@ -187,6 +187,54 @@ describe('runDaemon', () => {
     expect(release).toHaveBeenCalledTimes(1)
   })
 
+  it('reports an empty mapping once, avoids consuming votes and resumes after sync recovers', async () => {
+    const playbook = PlaybookSchema.parse({version: 1, actions: {gen: {schedule: 'every 1m', type: 'shell', run: 'echo y'}}})
+    const supporter = vi.fn(async () => undefined)
+    const council = vi.fn(async () => undefined)
+    const beats: Array<{ok: boolean; action?: string}> = []
+    let tick = 0
+    await runDaemon({
+      ...scenario(VALID), supporter, council, registerSignals: false, maxIterations: 4, spawn: noopSpawn,
+      sleep: async (_ms, signal) => {
+        if (signal && _ms === 99999) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), {once: true}))
+      },
+      heartbeatIntervalMs: 99999,
+      heartbeat: async (ok, stops) => { beats.push({ok, action: stops?.[0]?.action}) },
+      sync: async onEmpty => {
+        tick++
+        if (tick <= 2) onEmpty?.('workspace-sync')
+        if (tick <= 3) return null
+        return {playbook, authorizedCwds: {}, ticketQueues: {}}
+      },
+    })
+    expect(beats.filter(b => !b.ok)).toEqual([{ok: false, action: 'workspace-sync'}])
+    expect(beats.at(-1)?.ok).toBe(true)
+    expect(supporter).toHaveBeenCalledTimes(1)
+    expect(council).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports a lost ticket session once and skips all claims until access returns', async () => {
+    const playbook = PlaybookSchema.parse({version: 1, actions: {gen: {schedule: 'every 1m', type: 'shell', run: 'echo y'}}})
+    const alerts: string[] = []
+    const iterations: number[] = []
+    let tick = 0
+    await runDaemon({
+      ...scenario(VALID), registerSignals: false, maxIterations: 3, spawn: noopSpawn,
+      intervalMs: 1,
+      heartbeat: async (ok, stops) => { if (!ok) alerts.push(stops?.[0]?.action ?? '') },
+      sync: async report => {
+        if (++tick < 3) {
+          report?.('ticket-access')
+          return null
+        }
+        return {playbook, authorizedCwds: {}, ticketQueues: {}}
+      },
+      onIteration: () => { iterations.push(tick) },
+    })
+    expect(alerts).toEqual(['ticket-access'])
+    expect(iterations).toEqual([3])
+  })
+
   it('sync returns null → skips runOnce (no iteration run)', async () => {
     const s = scenario(VALID)
     let iterations = 0
@@ -413,6 +461,7 @@ describe('runDaemon — council pass (CYAU-273)', () => {
     const logs: string[] = []
     await runDaemon({...s, ...base, maxIterations: 1, council, isAlive: () => true, log: (m) => logs.push(m)})
     expect(council).not.toHaveBeenCalled()
+    expect(logs).toContain('cycle: machine busy, skipped this round')
     expect(logs).toContain('council: machine busy, skipped this round')
     // Someone else's lock is never removed.
     expect(readLock(s.lockFile)?.label).toBe('automator-update')

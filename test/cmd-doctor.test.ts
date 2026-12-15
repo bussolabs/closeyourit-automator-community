@@ -435,6 +435,45 @@ describe('doctor — last hang (CYAU-289)', () => {
   })
 })
 
+// CYAU-292 — the log bundle is its own path of doctor, and it never sends without a person.
+describe('doctor --log-bundle', () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  it('refuses a value that is not a ticket code', async () => {
+    const {message} = await runExpectingExit(Doctor, ['--log-bundle', '../etc'], 2)
+    expect(message).toContain('C400-LOGBUNDLE-001')
+    expect(probes.probeAllAsync).not.toHaveBeenCalled()
+  })
+
+  it('without a terminal sends nothing and says a typed confirmation is needed', async () => {
+    // Whatever runs the suite, this case has no terminal; the worker's own stdin is never touched.
+    class NoTerminalDoctor extends Doctor {
+      protected hasTerminal(): boolean {
+        return false
+      }
+    }
+
+    const {message} = await runExpectingExit(NoTerminalDoctor, ['--log-bundle', 'CYAU-292', '--project', 'CYAU'], 3)
+    expect(message).toContain('C409-LOGBUNDLE-002')
+    expect(message).toContain('explicit confirmation')
+    expect(probes.probeAllAsync).not.toHaveBeenCalled()
+  })
+
+  it('requires an explicit matching project without remote diagnostic probes', async () => {
+    for (const extra of [[], ['--project', 'OTHER']]) {
+      await runExpectingExit(Doctor, ['--log-bundle', 'CYAU-292', ...extra], 2)
+    }
+    expect(probes.probeAllAsync).not.toHaveBeenCalled()
+    expect(probes.probeAgentRuntimes).not.toHaveBeenCalled()
+  })
+
+  it('refuses JSON mode even when a terminal exists', async () => {
+    class TerminalDoctor extends Doctor { protected hasTerminal(): boolean { return true } }
+    await runExpectingExit(TerminalDoctor, ['--log-bundle', 'CYAU-292', '--project', 'CYAU', '--json'], 3)
+    expect(probes.probeAllAsync).not.toHaveBeenCalled()
+  })
+})
+
 // CYAU-325 — doctor says, for each repository of the machine, whether GitHub protects main and the release tags.
 describe('doctor — repository protection (CYAU-325)', () => {
   beforeEach(() => {

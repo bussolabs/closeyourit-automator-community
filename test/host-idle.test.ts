@@ -23,6 +23,15 @@ afterEach(() => {
 })
 
 describe('holdIdleHost — the idle machine lends itself, the working one does not', () => {
+  it('refuses an update immediately when the old cycle lock is unreadable', () => {
+    const lockFile = temporaryLockFile()
+    fs.writeFileSync(lockFile, '{')
+    const hold = holdIdleHost({lockFile})
+    expect(hold.held).toBe(false)
+    expect(hold).not.toHaveProperty('busy', true)
+    expect(fs.readFileSync(lockFile, 'utf8')).toBe('{')
+  })
+
   it('no cycle running → successful hold and lock written on behalf of the update', () => {
     const lockFile = temporaryLockFile()
     const hold = holdIdleHost({lockFile})

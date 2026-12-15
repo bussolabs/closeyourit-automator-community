@@ -1,4 +1,4 @@
-import {acquire, defaultIsAlive, type IsAlive, readLock, release} from './lock'
+import {acquire, defaultIsAlive, type IsAlive, readLock} from './lock'
 import {lockPath} from './paths'
 
 // CYAU-202 — "is the machine free?" for the automatic update.
@@ -36,7 +36,7 @@ export interface IdleHoldDeps {
 export function holdIdleHost(deps: IdleHoldDeps = {}): IdleHold {
   const lockFile = deps.lockFile ?? lockPath()
   const isAlive = deps.isAlive ?? defaultIsAlive
-  let acquired: boolean
+  let acquired: ReturnType<typeof acquire>
   try {
     acquired = acquire(lockFile, IDLE_HOLD_LABEL, isAlive)
   } catch (error) {
@@ -57,7 +57,7 @@ export function holdIdleHost(deps: IdleHoldDeps = {}): IdleHold {
       // cycle that restarted in the meantime.
       if (releasedByUs) return
       releasedByUs = true
-      release(lockFile)
+      acquired.release()
     },
   }
 }

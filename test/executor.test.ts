@@ -10,10 +10,14 @@ import {saveManagedServiceConfig} from '../src/lib/managed-service'
 import {type StrongContainmentBackend, type StrongContainmentHandle} from '../src/lib/process-containment'
 import {normalizeAgentResult} from '../src/lib/agent-result'
 import {resetOrgClaudeCredential} from '../src/lib/org-claude-credential'
+import {LOG_LINE_STAMP} from '../src/lib/logger'
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-exec-'))
 const now = new Date('2026-07-07T00:00:00.000Z')
 afterAll(() => fs.rmSync(dir, {recursive: true, force: true}))
+
+/** The log without the time in front of each line (CYAU-292), to read the order of what was written. */
+const unstamped = (log: string): string => log.replace(new RegExp(LOG_LINE_STAMP.source, 'gm'), '')
 
 /** Builds a typed Action with the defaults applied (via zod). */
 function action(partial: Record<string, unknown>): Action {
@@ -586,7 +590,7 @@ describe('runAction', () => {
     ])
 
     const result = await runAction('interleaved-secret', action({type: 'shell', run: 'x'}), ctx(spawn))
-    const log = fs.readFileSync(result.logPath, 'utf8')
+    const log = unstamped(fs.readFileSync(result.logPath, 'utf8'))
     expect(log).toContain('stdout-before:[REDACTED]stderr-event\n:stdout-after\n')
     expect(log).not.toContain(token)
   })
@@ -600,7 +604,7 @@ describe('runAction', () => {
     ])
 
     const result = await runAction('reverse-interleaved-secret', action({type: 'shell', run: 'x'}), ctx(spawn))
-    const log = fs.readFileSync(result.logPath, 'utf8')
+    const log = unstamped(fs.readFileSync(result.logPath, 'utf8'))
     expect(log).toContain('stderr-before:[REDACTED]stdout-event\n:stderr-after\n')
     expect(log).not.toContain(token)
   })
@@ -1520,7 +1524,7 @@ describe('runAction with stream events', () => {
     const raw = ' { "type": "system", "subtype": "init" }\r\n' + resultLine
     const result = await runAction('a', action({type: 'claude', run: 'ciao'}), ctx(makeSpawn({code: 0, stdout: raw}).spawn))
     expect(result.stdout).toBe(raw)
-    expect(fs.readFileSync(result.logPath, 'utf8')).toContain(raw.replace('\r', ' '))
+    expect(unstamped(fs.readFileSync(result.logPath, 'utf8'))).toContain(raw.replace('\r', ' '))
   })
 
   it('streams events to the caller and leaves only the result line in stdout', async () => {

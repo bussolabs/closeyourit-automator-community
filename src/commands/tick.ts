@@ -12,7 +12,7 @@ import {makeLeaseRenewer} from '../lib/lease'
 import {makeOrgClaudeCredentialReconciler} from '../lib/org-claude-credential'
 import {makeOrgOpenrouterKeyReconciler} from '../lib/org-openrouter-credential'
 import {makeSkillsReconciler} from '../lib/skills-manifest'
-import {makeSync} from '../lib/sync'
+import {makeSync, syncStop, type SyncBlock} from '../lib/sync'
 import {agentConversationsDir, logsDir, lockPath, playbookPath, skillsModeEnabled, statePath, updateDrainPath} from '../lib/paths'
 import {updateDrainPending} from '../lib/update-drain'
 import {localConversationStore} from '../lib/agent-conversation'
@@ -87,8 +87,14 @@ export default class Tick extends BaseCommand {
     let authorizedCwds: Record<string, string> | undefined
     let ticketQueues: Record<string, TicketQueueTarget> | undefined
     if (sync) {
-      const synced = await sync()
+      let issue: SyncBlock | undefined
+      const synced = await sync(action => { issue = action })
       if (!synced) {
+        if (issue) {
+          const stop = syncStop(issue)
+          await this.hostBeat(secrets)?.(false, [stop]).catch(() => undefined)
+          if (!this.jsonEnabled()) this.log(stop.reason)
+        }
         if (!this.jsonEnabled()) this.log('sync: niente da eseguire')
         return {skipped: true, executed: [], seeded: [], scheduleErrors: [], pruned: 0}
       }

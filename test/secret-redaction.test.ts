@@ -1,8 +1,61 @@
 import {describe, expect, it} from 'vitest'
 import {MANAGED_SECRET_ENV} from '../src/lib/env-capabilities'
-import {createStreamingSecretRedactor, redactSecrets} from '../src/lib/secret-redaction'
+import {createDiagnosticLineRedactor, createStreamingSecretRedactor, redactSecrets, redactSecretsAtTruncation} from '../src/lib/secret-redaction'
 
 describe('redactSecrets', () => {
+  it.each(['CERTIFICATE', 'PUBLIC KEY', 'RSA PUBLIC KEY', 'PGP MESSAGE'])('preserves %s blocks at every stream split', (label) => {
+    const raw = `before -----BEGIN ${label}-----\npublic-data\n-----END ${label}-----\nafter\n`
+    for (let split = 1; split < raw.length; split++) {
+      const redactor = createStreamingSecretRedactor()
+      const result = redactor.write(raw.slice(0, split)) + redactor.write(raw.slice(split))
+      expect(result).toBe(raw)
+      expect(redactor.pendingLength()).toBe(0)
+      expect(redactor.flush()).toBe('')
+    }
+  })
+
+  it.each(['progress -', '-----', '-----BEGIN ', '-----BEGIN CERTIFICATE-----', '-----BEGIN PUBLIC KEY-----'])('preserves harmless diagnostic tails: %s', (raw) => {
+    expect(redactSecretsAtTruncation(raw)).toBe(raw)
+    expect(createDiagnosticLineRedactor()(raw)).toBe(raw)
+  })
+
+  it.each(['PRIVATE KEY', 'RSA PRIVATE KEY', 'ENCRYPTED PRIVATE KEY'])('still masks truncated and fragmented %s blocks', (label) => {
+    const raw = `before -----BEGIN ${label}-----\nsecret-body\n-----END ${label}----- after\n`
+    for (let split = 1; split < raw.length; split++) {
+      const redactor = createStreamingSecretRedactor()
+      expect(redactor.write(raw.slice(0, split)) + redactor.write(raw.slice(split)) + redactor.flush()).toBe('before [REDACTED] after\n')
+    }
+    expect(redactSecretsAtTruncation(`before -----BEGIN ${label}--`)).toBe('before [REDACTED]')
+  })
+
+  it('removes the body of an unfinished PEM key', () => {
+    expect(redactSecrets('before -----BEGIN PRIVATE KEY-----\nsecret-body\nunfinished')).toBe('before [REDACTED]')
+  })
+
+  it('protects PEM keys split at every character boundary', () => {
+    const raw = 'before -----BEGIN PRIVATE KEY-----\nsecret-body\n-----END PRIVATE KEY----- after\n'
+    for (let split = 1; split < raw.length; split++) {
+      const redactor = createStreamingSecretRedactor()
+      const result = redactor.write(raw.slice(0, split)) + redactor.write(raw.slice(split)) + redactor.flush()
+      expect(result).toBe('before [REDACTED] after\n')
+    }
+  })
+
+  it('suppresses a PEM continuation after the streaming buffer is forced closed', () => {
+    const redactor = createStreamingSecretRedactor()
+    expect(redactor.write('-----BEGIN PRIVATE KEY-----\nsecret-body')).toBe('')
+    expect(redactor.forceRedactPending()).toBe('[REDACTED]')
+    expect(redactor.write('more-body\n-----END PRIVATE')).toBe('')
+    expect(redactor.write(' KEY----- safe\n') + redactor.flush()).toBe(' safe\n')
+  })
+
+  it('keeps a second incomplete PEM buffered after a completed key', () => {
+    const redactor = createStreamingSecretRedactor()
+    const first = redactor.write('-----BEGIN PRIVATE KEY-----\none\n-----END PRIVATE KEY-----\n-----BEGIN PRIVATE KEY-----\ntwo')
+    const rest = redactor.write('more\n-----END PRIVATE KEY-----') + redactor.flush()
+    expect(first + rest).toBe('[REDACTED]\n[REDACTED]')
+  })
+
   it('removes credentials from authenticated source URLs in installation errors', () => {
     expect(redactSecrets('Could not fetch https://user:password@example.invalid/gems')).toBe('Could not fetch [REDACTED]example.invalid/gems')
     expect(redactSecrets('https://opaque-token@example.invalid/gems')).toBe('[REDACTED]example.invalid/gems')

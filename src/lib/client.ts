@@ -139,11 +139,19 @@ export interface ClaimedTicketCandidate {
      * constraint from a plan nobody approved.
      */
     frozen_plan_version?: unknown
+    pending_review?: unknown
     /** CYAU-236 — blocking findings of the latest attempt of the ready phase that the review rejected. */
     rework?: unknown
     /** CYAU-300 — this round resolves a code conflict with main left by the previous one. */
     conflict_resolution?: unknown
   }
+}
+
+export interface PendingReview {
+  plan_version: number
+  snapshot_digest: string
+  head_sha: string
+  result: Record<string, unknown>
 }
 
 export interface TicketQueueCandidate extends ClaimedTicketCandidate {
@@ -482,7 +490,7 @@ export interface AutomatorClient {
    */
   deliverAttempt(attemptId: string, payload: AttemptDelivery): Promise<AttemptDeliveryResult>
   // Tells the server the attempt ended on the machine without a delivery, and why. Best-effort: true only on 2xx.
-  reportAttemptFailure(attemptId: string, reason: string): Promise<boolean>
+  reportAttemptFailure(attemptId: string, reason: string, pending?: PendingReview): Promise<boolean>
   /** CYAU-282 — the agent's steps while the attempt runs, in numbered batches the app stores once. */
   sendLiveEvents(attemptId: string, records: LiveRecord[]): Promise<LiveEventsSendResult>
 }
@@ -929,11 +937,11 @@ export function makeClient(cfg: SyncConfig,fetchFn: FetchFn = globalThis.fetch, 
 
     // The reason goes on the attempt (the card shows it as written). Without this call the server only learns that
     // the lease was released and closes the attempt minutes later, with no cause.
-    async reportAttemptFailure(attemptId, reason) {
+    async reportAttemptFailure(attemptId, reason, pending) {
       if (!opHeaders) return false
       try {
         const res = await fetchFn(`${base}/api/v1/agent_attempts/${encodeURIComponent(attemptId)}/failure`, {
-          method: 'POST', headers: opHeaders, body: JSON.stringify({reason}), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          method: 'POST', headers: opHeaders, body: JSON.stringify({reason, pending_review: pending}), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         })
         return res.ok
       } catch {

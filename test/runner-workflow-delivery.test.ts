@@ -5,6 +5,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import {spawnSync} from 'node:child_process'
 import {afterAll, describe, expect, it, vi} from 'vitest'
+import {LOG_LINE_STAMP} from '../src/lib/logger'
 import {runOnce, type StagingRework} from '../src/lib/runner'
 import {stagingReworkFor} from '../src/lib/ticket-preflight'
 import {type RunContext, type RunResult} from '../src/lib/executor'
@@ -118,7 +119,8 @@ async function dispatch(opts: {
   /** CYAU-335: whose fault it was when the diff review produced no verdict. */
   lastReviewFault?: () => ReviewFaultKind | null
   /** CYAU-335: what the attempt is told when the review never ran. */
-  reportFailure?: (reason: string) => Promise<void>
+  reportFailure?: (reason: string, packet?: unknown) => Promise<void>
+  reviewContext?: {planVersion: number; snapshot: string; pending?: unknown; matches?: (url: string, sha: string) => Promise<boolean>}
   /** CYAU-335: `true` when the attempt counted at the claim is given back. */
   settleQuotaPause?: (paused: boolean) => void
   /** CYAU-335: the wait between two tries of the review. A no-op by default, so the tests do not wait. */
@@ -199,6 +201,7 @@ async function dispatch(opts: {
         ...(opts.afterVerificationFailure ? {afterVerificationFailure: opts.afterVerificationFailure} : {}),
         ...(opts.reviewOnDiff ? {reviewOnDiff: opts.reviewOnDiff} : {}),
         ...(opts.lastReviewFault ? {lastReviewFault: opts.lastReviewFault} : {}),
+        ...(opts.reviewContext ? {reviewContext: opts.reviewContext} : {}),
         ...(opts.reportFailure ? {reportFailure: opts.reportFailure} : {}),
       },
     }),
@@ -791,7 +794,8 @@ describe('runOnce — phase result delivery (CYAU-105)', () => {
       const {log} = await dispatch({
         stdout: JSON.stringify({...ENUM_INVENTATO, failure}), executionPhase: 'autopilot', ticketCode: 'CYAU-192', deliver,
       })
-      const line = log.split('\n').find((row) => row.startsWith('# issues: '))!
+      // CYAU-292: every log line starts with its own time.
+      const line = log.split('\n').map((row) => row.replace(LOG_LINE_STAMP, '')).find((row) => row.startsWith('# issues: '))!
       expect(line).toBeDefined()
       expect(line.length).toBeLessThan(4096 + 100)
       expect(line).toMatch(/ … \[\d+ caratteri omessi\]$/u)
@@ -1351,6 +1355,59 @@ describe('runOnce — phase result delivery (CYAU-105)', () => {
     expect(deliver).toHaveBeenCalledWith(expect.objectContaining({
       review: expect.objectContaining({depth: 'result'}),
     }))
+  })
+
+  it('moves a verified proposal across workers after a technical fault and reruns the gate and diff review', async () => {
+    const cwd = fs.mkdtempSync(path.join(dir, 'review-retry-'))
+    const git = (...args: string[]) => {
+      const result = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], {cwd, encoding: 'utf8'})
+      expect(result.status).toBe(0)
+      return result.stdout.trim()
+    }
+    git('init', '-q', '-b', 'ticket/CYAU-178')
+    git('commit', '--allow-empty', '-qm', 'base')
+    git('update-ref', 'refs/remotes/origin/HEAD', 'HEAD')
+    fs.writeFileSync(path.join(cwd, 'change'), 'ready')
+    git('add', 'change')
+    git('commit', '-qm', 'proposal')
+    const headSha = git('rev-parse', 'HEAD')
+    const verify = vi.fn(async () => ({status: 'passed' as const, summary: 'green', headSha}))
+    const deliver = vi.fn<[AttemptDelivery], Promise<AttemptDeliveryResult>>().mockResolvedValue({outcome: 'ok', status: 200})
+    const reviewContext = {planVersion: 3, snapshot: 'original'}
+    const common = {authorizedCwd: cwd, executionPhase: 'autopilot' as const, ticketCode: AUTOPILOT_RESULT.code,
+      stdout: JSON.stringify(AUTOPILOT_RESULT), deliver, verify, reviewContext}
+    const failure = vi.fn(async (_reason: string, _packet?: unknown) => undefined)
+    await dispatch({...common, reportFailure: failure, lastReviewFault: () => 'transient',
+      reviewOnDiff: async () => ({status: 'unavailable', depth: 'diff', summary: 'offline'})})
+    const pending = failure.mock.calls[0]?.[1]
+    expect(pending).toMatchObject({head_sha: headSha, plan_version: 3, snapshot_digest: 'original', result: AUTOPILOT_RESULT})
+    expect(deliver).not.toHaveBeenCalled()
+    const writer = runtimeWith(common.stdout, '')
+    const execute = vi.spyOn(writer, 'execute')
+    const reviewOnDiff = vi.fn(async () => ATTESTATA)
+    const resume = (snapshot: string) => dispatch({...common, implementer: writer, reviewOnDiff,
+      reviewContext: {...reviewContext, snapshot, pending}})
+    await resume('original')
+    expect(execute).not.toHaveBeenCalled()
+    expect(verify).toHaveBeenCalledTimes(2)
+    expect(reviewOnDiff).toHaveBeenCalledOnce()
+    expect(deliver).toHaveBeenCalledOnce()
+    const matches = vi.fn(async () => true)
+    const legacy = {...common, verify: undefined, implementer: writer, reviewOnDiff,
+      reviewContext: {...reviewContext, pending, matches}}
+    await dispatch(legacy)
+    expect(matches).toHaveBeenCalledWith(AUTOPILOT_RESULT.delivery.prUrl, headSha)
+    expect(execute).not.toHaveBeenCalled()
+    const secondFailure = vi.fn(async (_reason: string, _packet?: unknown) => undefined)
+    await dispatch({...legacy, reportFailure: secondFailure, lastReviewFault: () => 'transient',
+      reviewOnDiff: async () => ({status: 'unavailable', depth: 'diff', summary: 'still offline'})})
+    expect(secondFailure.mock.calls[0]?.[1]).toEqual(pending)
+    expect(execute).not.toHaveBeenCalled()
+    await resume('changed')
+    expect(execute).toHaveBeenCalledOnce()
+    git('commit', '--allow-empty', '-qm', 'changed')
+    await resume('original')
+    expect(execute).toHaveBeenCalledTimes(2)
   })
 
   // CYRA-1004 — work found already delivered still carries its commits in the ticket's working copy, and

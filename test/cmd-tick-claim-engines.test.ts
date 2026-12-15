@@ -18,9 +18,14 @@ import {run} from './helpers/command'
 
 const quota = vi.hoisted(() => ({asked: [] as RuntimeId[][], paused: new Set<string>()}))
 
+const syncState = vi.hoisted(() => ({blocked: false, failures: 0}))
+
 vi.mock('../src/lib/sync', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/sync')>()
-  return {...actual, makeSync: () => undefined}
+  return {...actual, makeSync: () => !syncState.blocked ? undefined : async (report: (action: string) => void) => {
+    report('ticket-access')
+    return null
+  }}
 })
 
 vi.mock('../src/lib/skills-manifest', async (importOriginal) => {
@@ -63,7 +68,8 @@ class Tick extends TickCommand {
   }
 
   protected hostBeat(secrets: Secrets) {
-    const fetchFn = vi.fn(async () => {
+    const fetchFn = vi.fn(async (_url: string, init: RequestInit) => {
+      if (JSON.parse(String(init.body)).status === 'fail') syncState.failures++
       if (declared === undefined) throw new Error('network down')
       return {ok: true, status: 202, json: async () => ({data: {engines: declared}})} as unknown as Response
     }) as unknown as typeof globalThis.fetch
@@ -110,6 +116,8 @@ beforeEach(() => {
     return {ok: true, status: 200, json: async () => ({data: null})} as unknown as Response
   }))
   hostEngines.replace(null)
+  syncState.blocked = false
+  syncState.failures = 0
   quota.asked = []
   quota.paused = new Set()
   declared = undefined
@@ -124,6 +132,14 @@ afterEach(() => {
 })
 
 describe('tick — the claim reads the engines of the beat before it', () => {
+  it('a single tick reports lost ticket access before any claim', async () => {
+    syncState.blocked = true
+    declared = allCodex
+    await run(Tick, [])
+    expect(claims).toBe(0)
+    expect(syncState.failures).toBe(1)
+  })
+
   it('scenario 1: all on Codex and Claude without quota → only Codex is checked and the tick asks for work', async () => {
     declared = allCodex
     quota.paused.add('claude')

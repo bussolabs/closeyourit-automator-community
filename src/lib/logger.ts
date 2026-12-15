@@ -31,6 +31,7 @@ const MAX_ORDERED_BUFFER_CHARS = 1024 * 1024
 interface BufferedLogEvent {
   source: LogSource
   chunk: string
+  at: Date
 }
 
 /**
@@ -44,11 +45,37 @@ function appendPrivate(file: string, text: string): void {
   fs.appendFileSync(file, text, {mode: 0o600})
 }
 
-/** Opens (creates) an action's log file: `logs/<action>-<ts>.log`. Every write is sanitized. */
-export function openLog(dir: string, action: string, now: Date): ActionLog {
+/** Every line of an action log starts with this stamp and one space (CYAU-292). */
+export const LOG_LINE_STAMP = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z) /
+
+/**
+ * Puts `at` in front of every line that STARTS inside `text` (CYAU-292): the log bundle keeps or drops each line
+ * by its own time, not by the file's. A chunk can end mid-line, so whether the next one starts a line is carried
+ * in `atLineStart`. Empty lines stay empty.
+ */
+export function stampLines(text: string, atLineStart: boolean, at: Date): {text: string; atLineStart: boolean} {
+  const stamp = `${at.toISOString()} `
+  let out = ''
+  let lineStart = atLineStart
+  for (const part of text.split(/(?<=\n)/)) {
+    if (part === '') continue
+    if (lineStart && part !== '\n' && part !== '\r\n') out += stamp
+    out += part
+    lineStart = part.endsWith('\n')
+  }
+  return {text: out, atLineStart: lineStart}
+}
+
+/** Opens (creates) an action's log file: `logs/<action>-<ts>.log`. Every write is sanitized and every line stamped. */
+export function openLog(dir: string, action: string, now: Date, clock: () => Date = () => new Date()): ActionLog {
   fs.mkdirSync(dir, {recursive: true, mode: 0o700})
   const file = path.join(dir, `${action}-${formatTimestamp(now)}.log`)
-  const append = (text: string): void => appendPrivate(file, text)
+  let atLineStart = true
+  const append = (text: string, at: Date = clock()): void => {
+    const stamped = stampLines(text, atLineStart, at)
+    appendPrivate(file, stamped.text)
+    atLineStart = stamped.atLineStart
+  }
   const streams = new Map<LogSource, ReturnType<typeof createStreamingSecretRedactor>>()
   let buffered: BufferedLogEvent[] = []
   let bufferedChars = 0
@@ -82,7 +109,7 @@ export function openLog(dir: string, action: string, now: Date): ActionLog {
       if (forced) stream.forceRedactPending()
     }
 
-    for (const chunk of safe) if (chunk !== '') append(sanitizeMultiline(chunk))
+    for (const [index, chunk] of safe.entries()) if (chunk !== '') append(sanitizeMultiline(chunk), buffered[index].at)
     buffered = []
     bufferedChars = 0
     bufferContexts = new Map()
@@ -125,16 +152,17 @@ export function openLog(dir: string, action: string, now: Date): ActionLog {
       )
     },
     write(chunk, source = 'stdout') {
+      const at = clock()
       const stream = streamFor(source)
       if (buffered.length === 0) {
         const safe = stream.write(chunk)
-        if (safe !== '') append(sanitizeMultiline(safe))
+        if (safe !== '') append(sanitizeMultiline(safe), at)
         const pendingLength = stream.pendingLength()
         if (pendingLength > 0) {
           for (const [existingSource, existingStream] of streams) {
             bufferContexts.set(existingSource, existingStream.leftContext())
           }
-          buffer({source, chunk: chunk.slice(-pendingLength)})
+          buffer({source, chunk: chunk.slice(-pendingLength), at})
         }
         return
       }
@@ -144,7 +172,7 @@ export function openLog(dir: string, action: string, now: Date): ActionLog {
       const safe = stream.write(chunk)
       const pendingLength = stream.pendingLength()
       const orderedChunk = wasSuppressing ? `${safe}${chunk.slice(chunk.length - pendingLength)}` : chunk
-      buffer({source, chunk: orderedChunk})
+      buffer({source, chunk: orderedChunk, at})
     },
     truncate() {
       if (buffered.length > 0) {
@@ -196,10 +224,29 @@ export function appendLogFooter(
       const label = sanitizeMultiline(excerpt.label)
       payload += [`# ---- ${label} ----`, sanitizeMultiline(redactSecrets(excerpt.text)), `# ---- fine ${label} ----`, ''].join('\n')
     }
-    appendPrivate(file, payload)
+    appendPrivate(file, stampLines(payload, endsAtLineStart(file), new Date()).text)
     return true
   } catch {
     return false
+  }
+}
+
+/** Whether the next byte appended to `file` starts a line: true for a missing or empty file. */
+function endsAtLineStart(file: string): boolean {
+  let fd: number
+  try {
+    fd = fs.openSync(file, 'r')
+  } catch {
+    return true
+  }
+  try {
+    const size = fs.fstatSync(fd).size
+    if (size === 0) return true
+    const last = Buffer.alloc(1)
+    fs.readSync(fd, last, 0, 1, size - 1)
+    return last[0] === 0x0a
+  } finally {
+    fs.closeSync(fd)
   }
 }
 

@@ -4,19 +4,19 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import {type Action, type Playbook} from './schema'
 import {selectDue} from './scheduler'
-import {isSafeRunId, quarantineCorruptState, readState, type RunStatus, saveState, updateAction} from './state'
+import {isRecord, isSafeRunId, quarantineCorruptState, readState, type RunStatus, saveState, updateAction} from './state'
 import {type RunResult, type SpawnFn, runPrecondition} from './executor'
 import {addRetryFindings} from './claude'
 import {codexSessionUsage, sessionCostUsd, sumTokenUsage, type TokenUsage} from './session-cost'
 import {CLAUDE_MODEL, CODEX_MODEL} from './models'
 import {type AgentRuntime, ClaudeRuntime, CodexRuntime, SpawnRuntime} from './runtime'
 import {type AgentRunResult, normalizeAgentResult} from './agent-result'
-import {acquire, type IsAlive, release} from './lock'
+import {acquire, type IsAlive} from './lock'
 import {appendLogFooter, boundedExcerpt, openLog, prune} from './logger'
 import {type SecretCapabilities} from './env-capabilities'
 import {type GithubTokenFetcher} from './github-token'
 import {ErrorCodes} from '../errors/error-codes'
-import {changedFilesSinceBase, conflictsWithBase, observedHeadSha, observedTagCommit, uncommittedFiles} from './ticket-delivery'
+import {defaultGitRun, changedFilesSinceBase, conflictsWithBase, observedHeadSha, observedTagCommit, uncommittedFiles} from './ticket-delivery'
 import {
   type TicketRunAfterResult,
   type TicketRunLifecycle,
@@ -25,6 +25,7 @@ import {
   testSlotFor,
 } from './ticket-cycle'
 import {
+  type PendingReview,
   type AttemptDelivery,
   type AttemptDeliveryResult,
   type LiveEventsSendResult,
@@ -111,7 +112,7 @@ export interface TicketQueueClaim {
   /** Gives the ticket back to the queue. Best-effort and idempotent: a missed release expires by itself server-side. */
   release(): Promise<void>
   /** Says on the attempt why the ticket is given back unworked. Best-effort. */
-  reportFailure?(reason: string): Promise<void>
+  reportFailure?(reason: string, pending?: PendingReview): Promise<void>
 }
 
 /**
@@ -194,6 +195,13 @@ export interface TicketAttemptSink {
 }
 
 export interface WorkflowDelivery {
+  reviewContext?: {
+    planVersion: number
+    snapshot: string
+    base?: string
+    pending?: unknown
+    matches?: (url: string, sha: string) => Promise<boolean>
+  }
   // Host-first (CYAU-87): the PHASE signed in the claim determines the result schema and the reviewer, not the catalog
   // `command` (not authoritative).
   executionPhase: ExecutionPhase
@@ -214,7 +222,7 @@ export interface WorkflowDelivery {
   /** CYAU-282 — sends the session's live steps to the attempt while it runs. */
   sendLiveEvents?(records: LiveRecord[]): Promise<LiveEventsSendResult>
   /** Says on the attempt why the machine leaves the ticket before the session starts. Best-effort. */
-  reportFailure?(reason: string): Promise<void>
+  reportFailure?(reason: string, pending?: PendingReview): Promise<void>
   /** Authoritative CI gate run after the parse and before spending the cross-review. */
   verify?(result: Record<string, unknown>, signal?: AbortSignal): Promise<WorkflowDeliveryVerification>
   /** Promotes the draft PR only after green CI and cross-review, re-attesting the SHA. */
@@ -787,12 +795,50 @@ function waitFor(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+// A saved result is input to the normal CI, tester, diff review and final SHA checks, never a verdict.
+async function pendingProposal(delivery: WorkflowDelivery | undefined, run: TicketRunLifecycle | undefined): Promise<string | undefined> {
+  const context = delivery?.reviewContext
+  const packet = context?.pending
+  if (!run || !context || !isRecord(packet) || delivery?.executionPhase !== 'autopilot' ||
+      (!delivery.verify && !context.matches) || !delivery.reviewOnDiff || packet.plan_version !== context.planVersion ||
+      packet.snapshot_digest !== context.snapshot || typeof packet.head_sha !== 'string' ||
+      !/^[0-9a-f]{40}$/.test(packet.head_sha) || !isRecord(packet.result)) return
+  const stdout = JSON.stringify(packet.result)
+  const result = parseWorkflowResultDetailed(stdout, 'autopilot').value
+  if (!result || result.code !== delivery.ticketCode || !['delivered', 'already-delivered'].includes(String(result.state))) return
+  const cwd = run.authorizedCwd
+  if (observedHeadSha(cwd) !== packet.head_sha || uncommittedFiles(cwd)?.length !== 0) return
+  if (defaultGitRun(['branch', '--show-current'], cwd).stdout.trim() !== run.branch) return
+  if (defaultGitRun(['merge-tree', '--write-tree', '--no-messages', context.base ?? 'origin/HEAD', 'HEAD'], cwd).status !== 0) return
+  if (context.matches && (!isRecord(result.delivery) || typeof result.delivery.prUrl !== 'string' ||
+      !await context.matches(result.delivery.prUrl, packet.head_sha))) return
+  return stdout
+}
+
+function reviewReplay(runtime: AgentRuntime, stdout: string): AgentRuntime {
+  return {
+    id: runtime.id,
+    healthCheck: async () => ({available: true}),
+    execute: (name, action, context) => {
+      const log = openLog(context.logDir, context.logName ?? name, context.now)
+      log.header({type: 'saved-delivery', command: 'resume verified proposal', cwd: context.authorizedCwd ?? '', start: context.now})
+      log.footer({status: 'success', phase: 'review-only'})
+      return {
+        result: Promise.resolve<RunResult>({status: 'success', exitCode: 0, errorCode: null,
+          durationMs: 0, logPath: log.path, stdout, stdoutTruncated: false}),
+        cancel: () => undefined,
+      }
+    },
+  }
+}
+
 export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
   const label = opts.label ?? 'automator'
   const persistState = opts.persistState ?? saveState
   const sleep = opts.sleep ?? waitFor
   const updatePending = opts.updatePending ?? (() => updateDrainPending(updateDrainPath(opts.lockFile), {isAlive: opts.isAlive}))
-  if (!acquire(opts.lockFile, label, opts.isAlive)) {
+  const cycleLock = acquire(opts.lockFile, label, opts.isAlive)
+  if (!cycleLock) {
     return {skipped: true, executed: [], seeded: [], scheduleErrors: [], pruned: 0, stateQuarantined: null, preflightStopped: [], flowFailures: []}
   }
 
@@ -1269,6 +1315,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
       let pulse: PulseWriter | undefined
       try {
         let retryPrompt = recoveredRetryPrompt ?? ticketRun?.retryPrompt
+        let saved = retryPrompt ? undefined : await pendingProposal(workflowDelivery, ticketRun)
         const originalRun = effectiveAction.run
         // CYAU-282 — a ticket's Claude session narrates its steps into a local queue, one per run so the
         // numbering continues across retries, and the sender passes the same lines to the app. The code view is
@@ -1330,6 +1377,8 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
           work: WorkSnapshot
         } | undefined
         while (true) {
+          const replay = saved
+          saved = undefined
           const correction = pendingCorrection
           const baseAttemptAction = retryPrompt
             ? {...effectiveAction, run: addRetryFindings(retryPrompt, originalRun)}
@@ -1356,7 +1405,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
             // entry stays in the registry until the phase ends, as for every session.
             conversation = {mode: 'resume', id: correction.id, prompt: correction.prompt}
             conversationId = correction.id
-          } else if (conversationBase && conversationStore) {
+          } else if (!replay && conversationBase && conversationStore) {
             const target = {...conversationBase, fingerprint: conversationFingerprint(attemptAction)}
             try {
               const choice = chooseConversation(conversationStore, target, retryPrompt ? 'review corrections to apply' : freshReason, opts.now)
@@ -1383,11 +1432,11 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
             }
           }
           // A fresh token per session: it lasts one hour, the same as the phase cap. CYAU-325: checked against the phase.
-          const githubToken = claimedTicket && opts.githubToken
+          const githubToken = !replay && claimedTicket && opts.githubToken
             ? await opts.githubToken(claimedTicket, workflowDelivery?.executionPhase)
             : undefined
           pulse?.open()
-          execution = await executeRuntime(runtime, name, attemptAction, {
+          execution = await executeRuntime(replay ? reviewReplay(runtime, replay) : runtime, name, attemptAction, {
             playbookDir: opts.playbookDir,
             logDir: opts.logDir,
             logName,
@@ -1856,7 +1905,16 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
               if (payloadReview.status === 'unavailable' && isTechnicalReviewFault(reviewFault)) {
                 reviewFaultHeld = true
                 const reason = reviewFaultReason(reviewFault, reviewDetail ?? payloadReview.summary)
-                await workflowDelivery.reportFailure?.(redactSecrets(reason).slice(0, 500)).catch(() => undefined)
+                const context = workflowDelivery.reviewContext
+                const observed = context && ticketRun ? observedHeadSha(ticketRun.authorizedCwd) : undefined
+                const confirmed = observed && (verifiedSha ? verifiedSha === observed :
+                  isRecord(structured.delivery) && typeof structured.delivery.prUrl === 'string' &&
+                    await context?.matches?.(structured.delivery.prUrl, observed))
+                const pending = context && observed && confirmed &&
+                  workflowDelivery.executionPhase === 'autopilot' && ['delivered', 'already-delivered'].includes(String(structured.state))
+                  ? {head_sha: observed, plan_version: context.planVersion, snapshot_digest: context.snapshot, result: structured}
+                  : undefined
+                await workflowDelivery.reportFailure?.(redactSecrets(reason).slice(0, 500), ...(pending ? [pending] : [])).catch(() => undefined)
                 deliveryRecord = recordDelivery(workflowDelivery, {
                   outcome: 'not-attempted',
                   errorCode: ErrorCodes.Review.unavailable,
@@ -2270,7 +2328,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
 
     return {skipped: false, executed, seeded: selection.seed.map((entry) => entry.name), scheduleErrors: selection.errors, pruned, stateQuarantined, preflightStopped, flowFailures}
   } finally {
-    release(opts.lockFile)
+    cycleLock.release()
   }
 }
 

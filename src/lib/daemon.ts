@@ -2,10 +2,10 @@ import * as path from 'node:path'
 import {loadPlaybook} from './playbook'
 import {runOnce, type ActionPreflightFn, type RunOnceOptions, type RunOnceResult, type TicketQueueTarget} from './runner'
 import {type SpawnFn} from './executor'
-import {acquire, type IsAlive, release} from './lock'
+import {acquire, type IsAlive} from './lock'
 import {redactSecrets} from './secret-redaction'
 import {type Playbook} from './schema'
-import {type SyncFn} from './sync'
+import {syncStop, type SyncBlock, type SyncFn} from './sync'
 import {AutomatorError} from '../errors/error-codes'
 import {type SecretCapabilities} from './env-capabilities'
 import {type PreflightStop} from './heartbeat'
@@ -36,6 +36,7 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000
  */
 export function formatIterationLines(result: RunOnceResult): string[] {
   const lines: string[] = []
+  if (result.skipped) lines.push('cycle: machine busy, skipped this round')
   for (const stopped of result.preflightStopped) {
     lines.push(`preflight stop "${stopped.name}" [${stopped.state}]: ${stopped.reason}`)
   }
@@ -137,8 +138,10 @@ async function runLockedPass(
   opts: Pick<DaemonOptions, 'lockFile' | 'label' | 'isAlive'>,
   log: (message: string) => void,
 ): Promise<void> {
+  let cycleLock: ReturnType<typeof acquire>
   try {
-    if (!acquire(opts.lockFile, `${opts.label ?? 'automator'}-${name}`, opts.isAlive)) {
+    cycleLock = acquire(opts.lockFile, `${opts.label ?? 'automator'}-${name}`, opts.isAlive)
+    if (!cycleLock) {
       log(`${name}: machine busy, skipped this round`)
       return
     }
@@ -151,7 +154,7 @@ async function runLockedPass(
   } catch (error) {
     log(`${name}: error (continuing): ${redactSecrets(error instanceof Error ? error.message : String(error))}`)
   } finally {
-    release(opts.lockFile)
+    cycleLock.release()
   }
 }
 
@@ -270,6 +273,7 @@ export async function runDaemon(opts: DaemonOptions): Promise<void> {
   const watchdogTimer = watchdog ? setInterval(tickWatchdog, TICK_INTERVAL_MS) : undefined
   watchdogTimer?.unref()
 
+  let blocked: SyncBlock | undefined
   let iterations = 0
   try {
     while (!controller.signal.aborted) {
@@ -278,7 +282,19 @@ export async function runDaemon(opts: DaemonOptions): Promise<void> {
         let authorizedCwds: Record<string, string> | undefined
         let ticketQueues: Record<string, TicketQueueTarget> | undefined
         if (opts.sync) {
-          const synced = await opts.sync()
+          // A failed fetch cannot prove that a previous block has cleared.
+          let issue: SyncBlock | undefined
+          const synced = await opts.sync(action => { issue = action })
+          if (issue && issue !== blocked) {
+            blocked = issue
+            const stop = syncStop(issue)
+            log(stop.reason)
+            await observedBeat?.(false, [stop])
+          } else if (synced && blocked) {
+            blocked = undefined
+            log('Project queues and ticket access available again.')
+            await observedBeat?.(true, [])
+          }
           playbook = synced?.playbook ?? null
           authorizedCwds = synced?.authorizedCwds
           ticketQueues = synced?.ticketQueues
@@ -293,10 +309,10 @@ export async function runDaemon(opts: DaemonOptions): Promise<void> {
 
         // A supporter pass never stops the round: it only proposes answers and plan verdicts the server judges.
         // CYAU-318: it holds the cycle lock like the council, so the update waits for its sessions.
-        if (opts.supporter && !updatePending) await runLockedPass('supporter', opts.supporter, controller.signal, opts, log)
+        if (opts.supporter && !blocked && !updatePending) await runLockedPass('supporter', opts.supporter, controller.signal, opts, log)
 
         // A council pass never stops the round: it only proposes and votes; the server decides.
-        if (opts.council && !updatePending) await runLockedPass('council', opts.council, controller.signal, opts, log)
+        if (opts.council && !blocked && !updatePending) await runLockedPass('council', opts.council, controller.signal, opts, log)
 
         if (playbook && !updatePending) {
           const result = await runOnce({

@@ -356,6 +356,17 @@ export const ErrorCodes = {
     // a known state (checkpoint), but OneClick did not complete. Operational failure, exit 1.
     failed: 'C500-ONECLICK-002',
   },
+  LogBundle: {
+    // `doctor --log-bundle` with a ticket code that is not one (CYAU-292): it ends up in a file name and in the argv
+    // of `cyi tickets attach`. Input defence. Exit 2.
+    invalidInput: 'C400-LOGBUNDLE-001',
+    // Nobody can confirm: no terminal, or `--json`. Nothing leaves the machine and the bundle is deleted. Exit 3.
+    confirmationRequired: 'C409-LOGBUNDLE-002',
+    // The bundle on disk is no longer the one previewed: nothing is sent and the bundle is deleted. Exit 3.
+    changed: 'C409-LOGBUNDLE-003',
+    // `cyi tickets attach` failed: the bundle did not reach the ticket. Exit 1.
+    attachFailed: 'C502-LOGBUNDLE-004',
+  },
   Runtime: {
     // A REQUIRED agent runtime (claude) present but not usable at doctor's `--version` probe.
     unavailable: 'C000-RUNTIME-001',

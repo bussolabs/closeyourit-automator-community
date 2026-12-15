@@ -1,4 +1,7 @@
+import {createInterface} from 'node:readline/promises'
+import {Flags} from '@oclif/core'
 import {BaseCommand} from '../base'
+import {attachWithCyi, buildLogBundle, isTicketCode, runLogBundleFlow} from '../lib/log-bundle'
 import {probeAllAsync} from '../lib/deps'
 import {probeRuntimes, type RuntimeStatus} from '../lib/runtime'
 import {renderTable} from '../lib/output'
@@ -25,10 +28,21 @@ import {machineRepositoryProtection, type Protection, type ProtectionReport} fro
 export default class Doctor extends BaseCommand {
   static description = 'Verifica CLI e runtime agente (claude/codex) prima di avviare il servizio'
 
-  static examples = ['<%= config.bin %> doctor', '<%= config.bin %> doctor --json']
+  static examples = ['<%= config.bin %> doctor', '<%= config.bin %> doctor --json', '<%= config.bin %> doctor --log-bundle CYAU-292 --project CYAU']
+
+  static flags = {
+    project: Flags.string({description: 'Explicit destination project key, matching the ticket prefix', dependsOn: ['log-bundle']}),
+    'log-bundle': Flags.string({
+      description: 'Build a bundle of the last 30 minutes of a ticket\'s logs, cleaned of secrets and machine data '
+        + '(max 4 MB), preview it and attach it to the ticket only after a typed confirmation',
+      helpValue: 'TICKET',
+    }),
+  }
 
   async run(): Promise<unknown> {
-    await this.parse(Doctor)
+    const {flags} = await this.parse(Doctor)
+    // CYAU-292 — the bundle is its own path: a machine that fails the checks below is exactly the one to diagnose.
+    if (flags['log-bundle'] !== undefined) return this.logBundle(flags['log-bundle'], flags.project)
     // The guardrails depend on hosts and domains saved in the unit, not in this shell (CYRA-914 B9). Only Linux has a
     // unit; elsewhere the host checks below already say the platform is unsupported.
     if (process.platform === 'linux') adoptServiceGuardrailEnv(serviceManager())
@@ -195,6 +209,40 @@ export default class Doctor extends BaseCommand {
       // Status and source only: the token itself never reaches the output.
       ...(claudeReview ? {claudeReview: {status: claudeReview.status, source: claudeReview.source}} : {}),
     }
+  }
+
+  private async logBundle(ticket: string, project?: string): Promise<unknown> {
+    if (!isTicketCode(ticket) || !project || project !== ticket.split('-')[0]) {
+      throw new AutomatorError(ErrorCodes.LogBundle.invalidInput, 'Provide --log-bundle TICKET and --project PROJECT with a matching ticket prefix.', 2)
+    }
+    return runLogBundleFlow({ticket, project}, {
+      build: () => buildLogBundle({ticket}),
+      interactive: this.hasTerminal() && !this.jsonEnabled(),
+      print: (line) => this.log(line),
+      async ask(question) {
+        const prompt = createInterface({input: process.stdin, output: process.stdout})
+        const abort = new AbortController()
+        const cancel = (): void => abort.abort()
+        prompt.on('SIGINT', cancel)
+        prompt.on('close', cancel)
+        process.once('SIGTERM', cancel)
+        try {
+          return await prompt.question(question, {signal: abort.signal})
+        } catch {
+          // End of input (Ctrl-D) is no confirmation.
+          return ''
+        } finally {
+          process.removeListener('SIGTERM', cancel)
+          prompt.close()
+        }
+      },
+      attach: attachWithCyi,
+    })
+  }
+
+  /** A person can answer only with a terminal on both input and output. */
+  protected hasTerminal(): boolean {
+    return process.stdin.isTTY === true && process.stdout.isTTY === true
   }
 }
 
