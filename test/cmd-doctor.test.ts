@@ -12,7 +12,21 @@ const probes = vi.hoisted(() => ({
   loadSecrets: vi.fn(() => ({})),
   dnsLookup: vi.fn(),
   machineRepositoryProtection: vi.fn(),
+  postgresReport: vi.fn(),
 }))
+
+// CYAU-366: the machine's real database, sudo and os-release are never read here.
+vi.mock('../src/lib/postgres-readiness', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/postgres-readiness')>()
+  probes.postgresReport.mockResolvedValue({
+    system: 'Debian GNU/Linux 13 (trixie)',
+    database: {ready: true, missing: [], version: 17, server: 'server responds on socket /run/postgresql/.s.PGSQL.5432'},
+    protectedScript: {usable: true},
+    manualCommand: 'sudo /opt/closeyourit-automator/postgres-setup',
+    grantCommands: ['sudo install -d x'],
+  })
+  return {...actual, postgresReport: probes.postgresReport}
+})
 
 // CYAU-325: GitHub is never asked for real; by default the real function runs and stops at the missing host.
 vi.mock('../src/lib/repo-protection', async (importOriginal) => {
@@ -509,5 +523,47 @@ describe('doctor — repository protection (CYAU-325)', () => {
 
     expect(stdout).toContain('Repository protection: not read, host not registered')
     expect(result).toMatchObject({ok: true, repositoryProtection: {repositories: []}})
+  })
+})
+
+// CYAU-366 WI-4 — doctor shows the system, the database state and the exact command; it never blocks nor installs.
+describe('doctor — PostgreSQL for Rails projects (CYAU-366)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    probes.loadSecrets.mockReturnValue({})
+    probes.probeAllAsync.mockResolvedValue(CLI_OK)
+    probes.probeRuntimes.mockResolvedValue([claudeAvailable, codexAvailable])
+    probes.probeLinuxHost.mockResolvedValue([{id: 'linux', ok: true}])
+    probes.probeAgentRuntimes.mockResolvedValue({ready: true})
+    probes.resolveReviewerRuntime.mockResolvedValue({command: '/usr/bin/x', prefix: [], readPaths: []})
+  })
+
+  it('a machine already set up shows version 17 and no command', async () => {
+    const {stdout, result} = await runCaptured(Doctor, [])
+
+    expect(stdout).toMatch(/system\s+Debian GNU\/Linux 13 \(trixie\)/)
+    expect(stdout).toMatch(/version\s+17/)
+    expect(stdout).toMatch(/ready for Rails\s+yes/)
+    expect(stdout).toMatch(/automatic setup\s+granted/)
+    expect(stdout).not.toContain('Prepare it by hand')
+    expect(result).toMatchObject({ok: true, postgres: {database: {ready: true, version: 17}}})
+  })
+
+  it('a machine without it says what is missing, the manual command and how to grant the automatic way, and still passes', async () => {
+    probes.postgresReport.mockResolvedValueOnce({
+      system: 'Debian GNU/Linux 13 (trixie)',
+      database: {ready: false, missing: ['PostgreSQL server unavailable (no database)'], version: null, server: 'no database'},
+      protectedScript: {usable: false, installed: false, detail: 'protected script not installed: automatic setup not granted'},
+      manualCommand: 'sudo sh /release/assets/postgres/postgres-setup.sh',
+      grantCommands: ['sudo install -d -o root -g root -m 0755 /opt/closeyourit-automator'],
+    })
+
+    const {stdout, result} = await runCaptured(Doctor, [])
+
+    expect(stdout).toMatch(/ready for Rails\s+no: PostgreSQL server unavailable/)
+    expect(stdout).toContain('Prepare it by hand (Debian 13 only): sudo sh /release/assets/postgres/postgres-setup.sh')
+    expect(stdout).toContain('Optional — to let this machine prepare it by itself, an administrator runs:')
+    expect(stdout).toContain('  sudo install -d -o root -g root -m 0755 /opt/closeyourit-automator')
+    expect(result).toMatchObject({ok: true})
   })
 })

@@ -40,6 +40,25 @@ vi.mock('../src/lib/linux-host', () => ({
   requireLinuxHost: () => undefined,
 }))
 
+// Installer tests must not start a live agent session or depend on the machine's configuration.
+vi.mock('../src/lib/runtime-probe', () => ({probeAgentRuntimes: async () => ({ready: true})}))
+vi.mock('../src/lib/config', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/lib/config')>()),
+  loadSecrets: () => ({}),
+}))
+
+// CYAU-366: the machine's real database and sudo are never read here.
+vi.mock('../src/lib/postgres-readiness', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/lib/postgres-readiness')>()),
+  postgresReport: async () => ({
+    system: 'Debian GNU/Linux 13 (trixie)',
+    database: {ready: true, missing: [], version: 17, server: 'socket'},
+    protectedScript: {usable: true},
+    manualCommand: 'sudo /opt/closeyourit-automator/postgres-setup',
+    grantCommands: [],
+  }),
+}))
+
 const {default: Doctor} = await import('../src/commands/doctor')
 const {default: Setup} = await import('../src/commands/setup')
 

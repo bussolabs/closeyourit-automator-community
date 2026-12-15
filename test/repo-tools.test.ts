@@ -40,6 +40,22 @@ describe('provisionRepoTools', () => {
     expect(fs.existsSync(install.cwd!)).toBe(false)
   })
 
+  it.each([
+    ['mise.toml', '[tools]\nflutter = "3.44.1" # stable'],
+    ['.mise.toml', "[tools]\n'flutter' = '3.44.1'"],
+    ['.tool-versions', 'flutter 3.44.1'],
+  ])('CYAU-349 identifies a pinned Flutter install failure in %s', async (file, config) => {
+    const {exec} = fakeExec({[file]: config}, {code: 1})
+    const result = await provisionRepoTools('/repo', 'pinned', {exec})
+    expect(result).toMatchObject({status: 'failed', flutterVersion: '3.44.1'})
+  })
+
+  it('CYAU-349 ignores comments, other settings and version selectors', async () => {
+    const {exec} = fakeExec({'mise.toml': '[env]\nflutter = "3.44.1"\n[tools]\n# flutter = "3.44.1"\nflutter = "3"'}, {code: 1})
+    const result = await provisionRepoTools('/repo', 'pinned', {exec})
+    expect(result).not.toHaveProperty('flutterVersion')
+  })
+
   it('does nothing when the base ref declares no tools', async () => {
     const {exec, calls} = fakeExec({})
 

@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.73.3] - 2026-12-15
+
+### Fixed
+
+- Nei ticket lunghi la macchina legge i commenti recenti prima del testo che rischia di essere tagliato. Il limite totale resta di 12000 caratteri.
+- L’aggiornamento automatico porta cyi alla 0.47.0 sulle macchine gestite con mise globale e selettore latest. Verifica la versione attiva e lascia intatte le versioni esplicite o più recenti (CYAU-380).
+
+### Added
+
+- Se la preparazione degli strumenti fallisce nei progetti senza configurazione obbligatoria, il registro del lavoro indica sistema, architettura e versione Flutter richiesta. Le verifiche restano attive (CYAU-349).
+
+- Prima di prendere un lavoro Rails che usa PostgreSQL, la macchina verifica server 17, permesso di creare database e vector. Se manca qualcosa lo segnala e prosegue con gli altri progetti. La preparazione automatica richiede uno script autorizzato (CYAU-366).
+
 ## [0.73.2] - 2026-12-15
 
 ### Security

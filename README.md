@@ -263,7 +263,8 @@ distribuito del ticket prima di prenotare il budget, quindi lo rinnovano durante
 Dettaglio, label e Guidance entrano nel prompt. Il testo del ticket e dei commenti entra come materiale non
 fidato, chiuso in un blocco delimitato che il contenuto non può chiudere: prima perde i caratteri invisibili
 (larghezza zero, controlli di direzione, caratteri di controllo; a capo e tabulazioni restano), poi, oltre 12000
-caratteri in tutto, viene tagliato alla fine e un avviso fuori dal blocco dice quanti caratteri mancano. Un host
+caratteri in tutto, anticipa i commenti recenti che entrano interi in 3000 caratteri, nel loro ordine.
+Taglia poi la parte finale e indica fuori dal blocco quanti caratteri mancano. Un host
 non registrato o un lease non attestabile bloccano il ticket in modalità fail-closed:
 
 ```yaml
@@ -348,6 +349,33 @@ AUTOMATOR_SANDBOX_DOMAINS=192.168.1.20 automator install --managed --playbook /p
 `automator doctor` lo controlla: con Codex, se il nome del server porta a un indirizzo privato, avvisa e indica
 la correzione esatta; se il nome non risponde entro tre secondi lo dice e prosegue (la ricerca gira in un processo
 separato, interrotto alla scadenza). L'avviso non blocca la macchina.
+
+#### PostgreSQL per i progetti Rails
+
+Un progetto il cui `config/database.yml` sul ramo principale usa PostgreSQL riceve lavoro solo su una macchina con
+PostgreSQL 17, l'utente `automator` con il permesso di creare database e l'estensione `vector` in `template1`.
+Altrimenti la macchina non chiede quel lavoro e la sua pagina dice cosa manca; gli altri progetti continuano.
+`automator doctor` mostra sistema, stato e comando. Lo script gira solo su Debian 13, non accetta argomenti,
+installa dall'archivio Debian e crea solo ciò che manca.
+
+Strada manuale, sempre disponibile (con i tuoi permessi di amministratore):
+
+```sh
+sudo sh ~/.local/lib/closeyourit-automator/current/assets/postgres/postgres-setup.sh
+```
+
+Strada automatica, solo se la concedi: copi lo script in una cartella di root e scrivi la regola. Il programma non
+scrive mai né l'uno né l'altra; prima di ogni uso controlla proprietario, permessi, impronta e che sudo non chieda
+password, e lo lancia al massimo una volta per avvio. Dopo ogni aggiornamento del programma ripeti la copia
+(`automator doctor` lo segnala):
+
+```sh
+sudo install -d -o root -g root -m 0755 /opt/closeyourit-automator
+sudo install -o root -g root -m 0755 ~/.local/lib/closeyourit-automator/current/assets/postgres/postgres-setup.sh \
+  /opt/closeyourit-automator/postgres-setup
+sudo visudo -f /etc/sudoers.d/closeyourit-automator-postgres
+# una sola riga:  automator ALL=(root) NOPASSWD: /opt/closeyourit-automator/postgres-setup ""
+```
 
 ## Comandi
 
@@ -508,6 +536,12 @@ insufficiente interrompe la preparazione con un errore, senza avviare l'agente.
   anche il rimedio, e `automator update --skip-service-preflight` aggiorna i soli byte gestiti senza interrogare
   né mutare il servizio — un difetto nei controlli si corregge quindi con un secondo `automator update` (che gira
   dal codice nuovo e riconcilia guardrail e daemon), non disinstallando e reinstallando a mano.
+- Il timer del servizio gestito verifica anche `cyi` (CYAU-380). Aggiorna solo lo shim di
+  `npm:@bussolabs/closeyourit-cli` installato con mise globale e selettore `latest`, quando la
+  versione attiva è inferiore a quella stabile prevista dalla release. Lascia intatte le altre
+  installazioni e le versioni esplicite. Dopo il cambio controlla `cyi --version`. Se il comando
+  fallisce o indica una versione inattesa, tenta di fissare la versione precedente e segnala
+  l'esito nel battito. Il ripristino esplicito sospende gli aggiornamenti di cyi fino al ritorno a `latest`.
 - L'aggiornamento non si lancia più a mano: `install --managed` installa accanto al daemon il timer utente
   `closeyourit-automator-update.timer` (ogni ora, con ritardo sparpagliato e `Persistent=true`, così una macchina
   spenta recupera l'occasione persa), e `uninstall` lo rimuove. Ogni `update` sano su unit gestita lo riconcilia

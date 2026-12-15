@@ -121,6 +121,8 @@ let installedTimers: Array<{homeDir: string; fields: AutoUpdateFields}> = []
 // CYAU-209: alignment of the model CLIs, injected. By default it is already aligned.
 let pinResult: PinResult = {outcome: 'aligned'}
 let pinCalls = 0
+let cyiResult: PinResult = {outcome: 'aligned'}
+let cyiCalls = 0
 
 // Test subclass: injects the fake probe in place of the real one (curl/tar/symlink).
 class TestUpdate extends Update {
@@ -136,6 +138,15 @@ class TestUpdate extends Update {
   protected waitIdle(signal: AbortSignal): Promise<IdleHold> {
     waitCalls += 1
     return idleWait(signal)
+  }
+
+  protected cyiUpdatePending(): boolean {
+    return cyiResult.outcome === 'updated'
+  }
+
+  protected reconcileCyi(): PinResult {
+    cyiCalls += 1
+    return cyiResult
   }
 
   protected runtimeUpdatePending(): boolean {
@@ -304,6 +315,8 @@ beforeEach(() => {
   installedTimers = []
   pinResult = {outcome: 'aligned'}
   pinCalls = 0
+  cyiCalls = 0
+  cyiResult = {outcome: 'aligned'}
   // The update outcome is recorded in the state folder (CYAU-202): isolating it keeps the tests out of
   // the real one of the machine.
   savedStateDir = process.env.AUTOMATOR_STATE_DIR
@@ -383,6 +396,15 @@ describe('update — model CLIs (CYAU-209)', () => {
     expect(readUpdateFailure()?.reason).toContain('CLI dei modelli: prova fallita con claude 2.1.274')
   })
 
+  it('CYAU-380 retains a cyi failure even after a successful model update', async () => {
+    upToDate()
+    pinResult = {outcome: 'updated', changes: ['codex']}
+    cyiResult = {outcome: 'failed', detail: 'cyi activation failed'}
+    await run(TestUpdate, ['--install-root', '/opt/a'])
+    expect(readUpdateFailure()?.reason).toContain('cyi activation failed')
+    expect(calls.restart).toBe(1)
+  })
+
   it('dry-run, recovery and busy machine do not touch the CLIs', async () => {
     upToDate()
     await run(TestUpdate, ['--install-root', '/opt/a', '--dry-run'])
@@ -390,6 +412,7 @@ describe('update — model CLIs (CYAU-209)', () => {
     idleHold = {held: false, reason: 'lavorazione in corso'}
     await run(TestUpdate, ['--install-root', '/opt/a'])
     expect(pinCalls).toBe(0)
+    expect(cyiCalls).toBe(0)
   })
 })
 
@@ -1070,6 +1093,21 @@ describe('update — waits for the free machine when a new version exists', () =
     expect(fs.existsSync(updateDrainPath())).toBe(false)
     expect(process.listenerCount('SIGTERM')).toBe(before)
     expect(readUpdateFailure()).toBeNull()
+  })
+
+  it('CYAU-380 waits for idle when only cyi is stale on the current release', async () => {
+    fakeOpts = {current: '1.2.0', manifest}
+    idleHold = busy
+    cyiResult = {outcome: 'updated', changes: ['cyi']}
+    idleWait = async () => {
+      expect(cyiCalls).toBe(0)
+      return {held: true, release: () => { idleReleases += 1 }}
+    }
+    await run(TestUpdate, ['--install-root', '/opt/a', '--json'])
+    expect(waitCalls).toBe(1)
+    expect(cyiCalls).toBe(1)
+    expect(calls.restart).toBe(1)
+    expect(idleReleases).toBe(1)
   })
 
   it('waits for idle before updating stale CLIs on the current release', async () => {

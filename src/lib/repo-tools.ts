@@ -50,6 +50,8 @@ export interface LibrariesOutcome {
 export interface ToolsOutcome {
   status: 'installed' | 'none' | 'failed'
   detail: string
+  /** Exact pin from the trusted base for diagnostics only, never used to choose an executable. */
+  flutterVersion?: string
   /** Kept apart from `status`: a library install that fails never counts as a missing tool (CYAU-355). */
   libraries?: LibrariesOutcome
 }
@@ -125,6 +127,21 @@ async function provisionLibraries(
   return {status: 'installed', detail: `gems from ${ref} installed`}
 }
 
+// CYAU-349: report the common exact pins only. Do not copy arbitrary mise values to a run log.
+function flutterPin(file: string, text: string): string | undefined {
+  if (file === '.tool-versions') return /^[ \t]*flutter[ \t]+(\d+\.\d+\.\d+)[ \t]*(?:#.*)?$/m.exec(text)?.[1]
+  if (!file.endsWith('.toml')) return undefined
+  let tools = false
+  for (const raw of text.split('\n')) {
+    const line = raw.split('#', 1)[0].trim()
+    if (line.startsWith('[')) tools = line === '[tools]'
+    if (!tools) continue
+    const pin = /^(?:flutter|"flutter"|'flutter')\s*=\s*(['"])(\d+\.\d+\.\d+)\1$/.exec(line)
+    if (pin) return pin[2]
+  }
+  return undefined
+}
+
 /** Never throws: a tool that cannot be installed shows up in the session, not as a lost run. */
 export async function provisionRepoTools(
   repoPath: string,
@@ -143,11 +160,13 @@ export async function provisionRepoTools(
   try {
     let found = 0
     let ruby = false
+    let flutterVersion: string | undefined
     for (const file of TOOL_CONFIG_FILES) {
       const shown = await show(file)
       if (shown.code !== 0) continue
       fs.writeFileSync(path.join(copy, file), shown.stdout)
       found += 1
+      flutterVersion ??= flutterPin(file, shown.stdout)
       ruby ||= file === '.ruby-version' || DECLARES_RUBY.test(shown.stdout)
     }
     let tools: ToolsOutcome = {status: 'none', detail: `no mise config on ${ref}`}
@@ -158,7 +177,9 @@ export async function provisionRepoTools(
         timeoutMs: ruby ? RUBY_INSTALL_TIMEOUT_MS : INSTALL_TIMEOUT_MS,
         signal: options.signal,
       })
-      if (install.code !== 0) return {status: 'failed', detail: failure(install, 'mise install')}
+      if (install.code !== 0) {
+        return {status: 'failed', detail: failure(install, 'mise install'), ...(flutterVersion ? {flutterVersion} : {})}
+      }
       tools = {status: 'installed', detail: `tools from ${ref} installed`}
     }
     let libraries: LibrariesOutcome | undefined

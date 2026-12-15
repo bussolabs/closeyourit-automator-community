@@ -15,12 +15,12 @@ export type PinResult =
   | {outcome: 'updated'; changes: string[]}
   | {outcome: 'rolled-back' | 'failed'; detail: string}
 
-export function defaultPinCommand(cmd: string, args: string[]): {code: number | null; stdout: string} {
+export function defaultPinCommand(cmd: string, args: string[], env?: NodeJS.ProcessEnv): {code: number | null; stdout: string} {
   // The child inherits the umask. With the distro default 0002 the runtimes landed group-writable and the review
   // trust policy refused them, so no diff review could start (CYRA-878).
   const previous = process.umask(0o022)
   try {
-    const result = spawnSync(cmd, args, {encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'ignore']})
+    const result = spawnSync(cmd, args, {env, encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'ignore']})
     return {code: result.error ? null : result.status, stdout: result.stdout ?? ''}
   } finally {
     process.umask(previous)

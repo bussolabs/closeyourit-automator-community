@@ -41,6 +41,7 @@ import {
 } from '../lib/update'
 import {redactSecrets} from '../lib/secret-redaction'
 import {recordUpdateOutcome} from '../lib/update-outcome'
+import {cyiUpdatePending, reconcileCyiPin} from '../lib/cyi-pin'
 import {type PinResult, reconcileRuntimePins, runtimePinsDiffer} from '../lib/runtime-pins'
 import {probeAgentRuntimes} from '../lib/runtime-probe'
 import {AutomatorError, ErrorCodes} from '../errors/error-codes'
@@ -581,6 +582,14 @@ export default class Update extends BaseCommand {
     return updateDrainPath()
   }
 
+  protected cyiUpdatePending(): boolean {
+    return cyiUpdatePending()
+  }
+
+  protected reconcileCyi(): PinResult {
+    return reconcileCyiPin()
+  }
+
   protected runtimeUpdatePending(): boolean {
     return runtimePinsDiffer()
   }
@@ -599,7 +608,7 @@ export default class Update extends BaseCommand {
       const selection = input.targetVersion === null
         ? selectTargetRelease(manifest, {channel: input.channel, currentVersion, serverVersion: input.serverVersion, allowDowngrade: input.allowDowngrade})
         : selectPinnedRelease(manifest, {channel: input.channel, currentVersion, targetVersion: input.targetVersion, serverVersion: input.serverVersion})
-      if (selection.decision === 'up-to-date' && currentVersion && this.runtimeUpdatePending()) {
+      if (selection.decision === 'up-to-date' && currentVersion && (this.runtimeUpdatePending() || this.cyiUpdatePending())) {
         return {fromVersion: currentVersion, toVersion: currentVersion}
       }
       if (selection.decision !== 'update' || selection.target === null) return null
@@ -676,6 +685,11 @@ export default class Update extends BaseCommand {
 
     // Recovery does not restart the daemon: changed CLIs would stay rejected until the next restart.
     const pins = skipServicePreflight ? null : await this.reconcileRuntimes()
+    const cyi = skipServicePreflight ? null : this.reconcileCyi()
+    if (cyi && !this.jsonEnabled()) {
+      if (cyi.outcome === 'updated') this.log(cyi.changes.join(', '))
+      if (cyi.outcome === 'failed' || cyi.outcome === 'rolled-back') this.warn(cyi.detail)
+    }
     if (pins && !this.jsonEnabled()) {
       if (pins.outcome === 'updated') this.log(`CLI dei modelli aggiornate: ${pins.changes.join(', ')}`)
       if (pins.outcome === 'failed' || pins.outcome === 'rolled-back') this.warn(`CLI dei modelli: ${pins.detail}`)
@@ -684,9 +698,9 @@ export default class Update extends BaseCommand {
     let result: UpdateResult
     try {
       result = runUpdate(
-        // CYAU-364 — restart a current release only when the model CLIs changed (the daemon snapshots them at start).
+        // CYAU-364 — restart a current release only when managed CLIs changed (the daemon snapshots them at start).
         {installRoot, channel, serverVersion, allowDowngrade, targetVersion, skipServicePreflight,
-          restartWhenCurrent: pins?.outcome === 'updated'},
+          restartWhenCurrent: pins?.outcome === 'updated' || cyi?.outcome === 'updated'},
         probe,
       )
     } catch (error) {
@@ -694,8 +708,11 @@ export default class Update extends BaseCommand {
     }
     const emitted = this.emit({dryRun: false, channel, installRoot, skipServicePreflight, result})
     // After emit, which clears the warning on a healthy update: CLIs left behind must be seen anyway.
-    if (pins?.outcome === 'failed' || pins?.outcome === 'rolled-back') {
-      this.rememberOutcome({outcome: 'failed', reason: `CLI dei modelli: ${pins.detail}`, fromVersion: null, toVersion: null})
+    const failures: string[] = []
+    if (pins?.outcome === 'failed' || pins?.outcome === 'rolled-back') failures.push(`CLI dei modelli: ${pins.detail}`)
+    if (cyi?.outcome === 'failed' || cyi?.outcome === 'rolled-back') failures.push(cyi.detail)
+    if (failures.length) {
+      this.rememberOutcome({outcome: 'failed', reason: failures.join(' / '), fromVersion: null, toVersion: null})
     }
     return emitted
   }

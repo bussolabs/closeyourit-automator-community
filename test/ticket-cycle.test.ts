@@ -205,6 +205,26 @@ describe('persistent ticket cycle', () => {
     expect(prepareRepository).not.toHaveBeenCalled()
   })
 
+  it('CYAU-349 records optional tool failures without storing installer output or changing startup', async () => {
+    const runsBase = temporaryDirectory()
+    const written = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+    try {
+      const lifecycle = await provider(runsBase, {
+        provisionTools: async () => ({status: 'failed', detail: 'private installer output', flutterVersion: '3.44.1'}),
+      }).prepare(input)
+      await expect(lifecycle.beforeRuntime()).resolves.toBeUndefined()
+      const artifact = readRun(runPath(input.runId, runsBase)).run!.checkpoints.at(-1)!.artifacts[0]
+      expect(artifact).toMatch(/\.repo-tools\.log$/)
+      const diagnostic = fs.readFileSync(artifact, 'utf8')
+      expect(diagnostic).toContain('Flutter 3.44.1')
+      expect(diagnostic).toContain(process.arch)
+      expect(diagnostic).not.toContain('private installer output')
+      expect(written.mock.calls.flat().join('')).not.toContain('private installer output')
+    } finally {
+      written.mockRestore()
+    }
+  })
+
   it('preserves legacy startup when no setup is declared', async () => {
     const prepareRepository = vi.fn()
     const lifecycle = await provider(temporaryDirectory(), {prepareRepository,

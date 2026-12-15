@@ -1408,6 +1408,19 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
           if (signal?.aborted) throw new RepositorySetupError('cancelled', 'Preparation cancelled')
           // CYAU-355 — gems that cannot be installed are noted and the session starts anyway: never a missing tool.
           const preparationArtifacts: string[] = []
+          // Projects without mandatory setup still run. Record the host and pin, never raw installer output.
+          if (tools.status === 'failed' && !trustedGate?.setup) {
+            const pin = tools.flutterVersion ? `; project requires Flutter ${tools.flutterVersion}` : ''
+            const diagnostic = `${input.ticket}: tool preparation failed on ${process.platform}/${process.arch}${pin}\n`
+            process.stderr.write(diagnostic)
+            const artifact = `${file}.repo-tools.log`
+            try {
+              fs.appendFileSync(artifact, diagnostic, {mode: 0o600})
+              preparationArtifacts.push(artifact)
+            } catch {
+              process.stderr.write(`${input.ticket}: could not persist tool preparation diagnostic\n`)
+            }
+          }
           if (tools.libraries?.status === 'failed') {
             const detail = redactSecrets(tools.libraries.detail).replace(/\s+/g, ' ').slice(0, 400)
             const diagnostic = `${input.ticket}: project libraries could not be installed from ${trustedBase}: ${detail}\n`

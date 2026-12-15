@@ -71,6 +71,7 @@ import {
 } from './ticket-attempts'
 import {agentQuotaGate, type QuotaReadiness} from './agent-quota'
 import {enginesInUse, hostEngines, type EngineRole, type HostEnginesStore} from './host-engines'
+import {makeDatabaseGate, type DatabaseGate} from './postgres-readiness'
 import {composeSkillInvocation, phaseToStep} from './flow-engine'
 import {createWriteConfinementAttestor, type WriteConfinementAttestation} from './write-confinement'
 import {type ExecutionPhase, type PhaseProfile, phaseProfile, phaseProfileDigest} from './phase-profile'
@@ -315,12 +316,12 @@ function enrichTicketAction(action: Action, result: TicketPreflightResult, image
     ] as const).flatMap(([label, value]) => value ? [`${label}: ${value}`] : []),
     '',
   ])
-  const comments = ticket.comments.flatMap((comment, index) => [`## Commento ${index + 1}`, comment.body ?? '', ''])
+  const comments = ticket.comments.map((comment, index) => [`## Commento ${index + 1}`, comment.body ?? '', ''].join('\n'))
   // CYAU-114: metadata, description, analysis, scenarios, DoD and EVERY comment come from outside — whoever writes the
   // ticket or one of its comments must not be able to give orders to the agent. Composed as material and made inert by
   // encodeUntrustedPromptData (JSON + escaping of <>&, the same primitive as the diff reviewer and the retry findings):
   // no content heading can imitate the authoritative instruction or close the delimiter any more.
-  const untrustedMaterial = [
+  const ticketDetails = [
     '# Dettaglio completo del ticket',
     `Titolo: ${ticket.title}`,
     ticket.kind ? `Tipo: ${ticket.kind}` : '',
@@ -346,10 +347,25 @@ function enrichTicketAction(action: Action, result: TicketPreflightResult, image
     ...(ticket.automationContext ? ['## Contesto automazione', ticket.automationContext, ''] : []),
     ...scenarios,
     ...(ticket.conditions?.length ? ['## Criteri di accettazione', ...ticket.conditions.map((condition) => `- ${condition}`), ''] : []),
-    ...comments,
-    ...siblingsMaterial(ticket.approvedSiblings),
-  ].join('\n')
-  const material = boundTicketMaterial(untrustedMaterial)
+  ]
+  const siblings = siblingsMaterial(ticket.approvedSiblings)
+  let material = boundTicketMaterial([...ticketDetails, ...comments, ...siblings].join('\n'))
+  // CYAU-347: the server sends oldest first. On overflow move recent complete comments after the heading
+  // so the correction and the subsequent rework notice survive together, within the same untrusted block.
+  if (material.removed > 0 && comments.length > 0) {
+    let remaining = UNTRUSTED_TICKET_MATERIAL_LIMIT / 4
+    let first = comments.length
+    while (first > 0) {
+      remaining -= Array.from(stripInvisibleCharacters(comments[first - 1] ?? '')).length + 1
+      if (remaining < 0) break
+      first--
+    }
+    if (first < comments.length) {
+      material = boundTicketMaterial([
+        ticketDetails[0], ...comments.slice(first), ...ticketDetails.slice(1), ...comments.slice(0, first), ...siblings,
+      ].join('\n'))
+    }
+  }
   const prompt = [
     `# Ticket preflight autorizzato: ${detail}`,
     '',
@@ -2277,6 +2293,8 @@ export function makeQueueClaimer(
     checkQuota?: (runtimes?: readonly RuntimeId[]) => Promise<QuotaReadiness>
     /** CYAU-305: the engines the last beat declared, shared with the heartbeat. Default: the process-wide list. */
     engines?: HostEnginesStore
+    /** CYAU-366: PostgreSQL ready for a project that uses it, given its local checkout. Injectable in tests. */
+    checkDatabase?: DatabaseGate
     now?: () => Date
   } = {},
 ): ((target: TicketQueueTarget) => Promise<QueueClaimOutcome>) | undefined {
@@ -2289,6 +2307,7 @@ export function makeQueueClaimer(
   const checkRuntimes = options.checkRuntimes ?? agentRuntimeReadiness
   const checkQuota = options.checkQuota ?? agentQuotaGate
   const engines = options.engines ?? hostEngines
+  const checkDatabase = options.checkDatabase ?? makeDatabaseGate()
   const now = options.now ?? (() => new Date())
   // The path passed is THE ONE the session runs (`pluginDir`), not an inferred one: with
   // AUTOMATOR_SKILLS_DIR the two diverge, and verifying the second would give the green light looking at
@@ -2342,6 +2361,10 @@ export function makeQueueClaimer(
   return async (target) => {
     const ready = await executionReady()
     if (!ready.ready) return {outcome: 'unready', detail: ready.detail}
+    // CYAU-366 — per queue, right before the claim: a Rails project without its database would fail every test,
+    // and after the claim the ticket would already be taken. Only this queue stops; the others still ask.
+    const database = await checkDatabase(secrets.hosts?.[target.projectKey]?.cwd)
+    if (!database.ready) return {outcome: 'unready', detail: database.detail}
     const api = makeClient(sync, globalThis.fetch, token)
     const runId = nextRunId()
     const result = await api.claimNextTicket({project_key: target.projectKey, host_id: hostId, run_id: runId})

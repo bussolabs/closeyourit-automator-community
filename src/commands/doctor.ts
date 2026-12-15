@@ -24,6 +24,7 @@ import {adoptServiceGuardrailEnv, serviceManager} from '../lib/service'
 import {readLastHang, type HangReport} from '../lib/hang-watchdog'
 import {loadSecrets, type Secrets} from '../lib/config'
 import {machineRepositoryProtection, type Protection, type ProtectionReport} from '../lib/repo-protection'
+import {postgresReport, type PostgresReport} from '../lib/postgres-readiness'
 
 export default class Doctor extends BaseCommand {
   static description = 'Verifica CLI e runtime agente (claude/codex) prima di avviare il servizio'
@@ -71,6 +72,9 @@ export default class Doctor extends BaseCommand {
     const lastHang = readLastHang()
     // CYAU-325 — whether GitHub protects main and the release tags of each assigned repository. Reported, never blocking.
     const protection = await repositoryProtection()
+    // CYAU-366 — PostgreSQL for Rails projects: the system, the quick check, the protected script and the commands.
+    // Reported, never blocking, and nothing is installed from here.
+    const postgres = await postgresReport()
 
     if (!this.jsonEnabled()) {
       this.log(
@@ -159,6 +163,8 @@ export default class Doctor extends BaseCommand {
       } else {
         this.log(`Repository protection: not read, ${protection.problem ?? 'no repository assigned to this machine'}.`)
       }
+      this.log('')
+      for (const line of describePostgres(postgres)) this.log(line)
       if (claudeReview) {
         this.log('')
         this.log(claudeReviewProblem ? `✗ Claude cannot review: ${claudeReviewProblem}` : claudeReviewSignIn(claudeReview))
@@ -206,6 +212,7 @@ export default class Doctor extends BaseCommand {
       ...(privateServer.kind === 'none' ? {} : {privateServer}),
       ...(lastHang ? {lastHang} : {}),
       repositoryProtection: protection,
+      postgres,
       // Status and source only: the token itself never reaches the output.
       ...(claudeReview ? {claudeReview: {status: claudeReview.status, source: claudeReview.source}} : {}),
     }
@@ -257,6 +264,30 @@ async function repositoryProtection(): Promise<ProtectionReport> {
   }
 
   return machineRepositoryProtection(secrets)
+}
+
+/** CYAU-366 — the four conditions, the system and the exact command to run by hand. */
+export function describePostgres(report: PostgresReport): string[] {
+  const {database, protectedScript} = report
+  const lines = [
+    renderTable(['POSTGRESQL', 'STATUS'], [
+      ['system', report.system],
+      ['server', database.server],
+      ['version', database.version === null ? 'unknown' : String(database.version)],
+      ['ready for Rails', database.ready ? 'yes' : `no: ${database.missing.join('; ')}`],
+      ['automatic setup', protectedScript.usable ? 'granted' : protectedScript.detail],
+    ]),
+  ]
+  if (!database.ready) {
+    lines.push(`Rails projects that use PostgreSQL get no work on this machine until it is ready. Prepare it by hand (Debian 13 only): ${report.manualCommand}`)
+  }
+  if (!protectedScript.usable) {
+    lines.push(protectedScript.installed
+      ? 'To refresh the protected script for this version, an administrator runs:'
+      : 'Optional — to let this machine prepare it by itself, an administrator runs:')
+    lines.push(...report.grantCommands.map((command) => `  ${command}`))
+  }
+  return lines
 }
 
 function describeHang(hang: HangReport): string {
