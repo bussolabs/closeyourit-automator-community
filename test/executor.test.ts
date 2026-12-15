@@ -355,12 +355,15 @@ describe('runAction', () => {
       empty: () => true,
     }
     const {spawn, calls} = makeSpawn({hang: true, pid: 9090})
+    const backend = strongBackend(handle)
+    const prepare = vi.spyOn(backend, 'prepare')
     const promise = runAction(
       'strong-timeout',
       action({type: 'shell', run: 'sleep 999', timeout: 1, containment: 'strong'}),
-      ctx(spawn, {strongContainment: strongBackend(handle)}),
+      ctx(spawn, {strongContainment: backend}),
     )
     await vi.advanceTimersByTimeAsync(1000)
+    expect(prepare).toHaveBeenCalledWith(expect.objectContaining({timeoutMs: 1000}))
     expect(signals).toEqual(['SIGTERM'])
     await vi.advanceTimersByTimeAsync(5000)
     expect(await promise).toMatchObject({status: 'timeout', errorCode: 'C124-EXEC-001'})

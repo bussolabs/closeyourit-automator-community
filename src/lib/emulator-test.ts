@@ -605,7 +605,7 @@ function runBounded(cmd: string, args: string[], opts: EmulatorRunOptions, procs
 async function runInContainment(
   backend: StrongContainmentBackend, limits: ContainmentLimits, cmd: string, args: string[], opts: EmulatorRunOptions, procs: ProcessLayer,
 ): Promise<EmulatorRunOutcome> {
-  const handle: StrongContainmentHandle = await backend.prepare({cmd, args, cwd: opts.cwd ?? process.cwd(), limits})
+  const handle: StrongContainmentHandle = await backend.prepare({cmd, args, cwd: opts.cwd ?? process.cwd(), limits, timeoutMs: opts.timeoutMs})
   const killCgroup = (): void => {
     Promise.resolve().then(() => handle.signal('SIGKILL')).catch(() => undefined)
   }

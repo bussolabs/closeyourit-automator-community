@@ -1,6 +1,7 @@
 import * as path from 'node:path'
 import {Flags} from '@oclif/core'
 import {BaseCommand} from '../base'
+import {initializeDaemonScopes} from '../lib/process-containment'
 import {runDaemon} from '../lib/daemon'
 import {makeSupporterPass} from '../lib/supporter'
 import {makeCouncilPass} from '../lib/council'
@@ -49,6 +50,7 @@ export default class Daemon extends BaseCommand {
     // Legacy upgrade: the previous updater does not know the generation marker of the new release. The first
     // boot adopts/repairs the canonical set on the persisted paths of the managed unit, using its effective Node,
     // before scheduling any run. An unmanaged service instead keeps using the paths derived from the env.
+    await initializeDaemonScopes()
     const guardrailPaths = activeManagedGuardrailPaths()
     if (!guardrailsInstalled(guardrailPaths)) {
       installGuardrails(path.join(this.config.root, 'assets', 'guardrails'), guardrailPaths)

@@ -67,6 +67,14 @@ Per ritirare una vecchia installazione Apple, segui la [procedura di dismissione
   senza prezzo noto o dati validi viene omesso. Il costo va al server, al conto del ticket e nel log;
   riletture e tester restano esclusi dal costo consegnato per entrambi i motori. Il salvataggio dei token e la pagina dei dettagli richiedono lavoro sul server.
 
+### Commenti GitHub selezionati
+
+Nella fase di codice, il server può inviare fino a 10 discussioni della PR oltre ai 10 rilievi della
+revisione automatica. La macchina tratta i commenti come dati non fidati. Controlla se sono ancora
+attuali, si ferma e chiede chiarimenti sul ticket se le richieste si contraddicono. Esegue test mirati
+e lascia all’app la chiusura delle discussioni. Se la selezione è incompleta, duplicata o supera
+48 KiB di JSON dopo la codifica, il tentativo non parte con una lista parziale.
+
 ### Stima dei consumi Codex
 
 Tariffe standard USD per milione di token, verificate il 23 novembre 2026 sulla

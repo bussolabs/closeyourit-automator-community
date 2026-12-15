@@ -831,6 +831,7 @@ export async function runAction(name: string, action: Action, ctx: RunContext): 
   env.GIT_CONFIG_VALUE_2 = AUTOMATOR_GIT_IDENTITY.name
   env.GIT_CONFIG_KEY_3 = 'user.email'
   env.GIT_CONFIG_VALUE_3 = AUTOMATOR_GIT_IDENTITY.email
+  const timeoutMs = (action.timeout ?? DEFAULT_TIMEOUT_S) * 1000
   let containment: StrongContainmentHandle | undefined
   if (action.containment === 'strong') {
     // CYAU-302 — on a host with the VM backend installed, agent sessions run in a disposable VM; plain shell
@@ -853,7 +854,7 @@ export async function runAction(name: string, action: Action, ctx: RunContext): 
       }
     }
     try {
-      containment = await backend.prepare({cmd: built.cmd, args: built.args, cwd: built.cwd, env})
+      containment = await backend.prepare({cmd: built.cmd, args: built.args, cwd: built.cwd, env, timeoutMs})
     } catch (error) {
       const log = openLog(ctx.logDir, ctx.logName ?? name, ctx.now)
       const reason = error instanceof Error ? error.message : 'preparazione strong containment fallita'
@@ -865,8 +866,6 @@ export async function runAction(name: string, action: Action, ctx: RunContext): 
       }
     }
   }
-
-  const timeoutMs = (action.timeout ?? DEFAULT_TIMEOUT_S) * 1000
 
   const log = openLog(ctx.logDir, ctx.logName ?? name, ctx.now)
   log.header({type: action.type, command: built.display, cwd: built.cwd, start: ctx.now})

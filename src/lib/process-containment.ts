@@ -8,6 +8,8 @@ const SYSTEM_CALL_TIMEOUT_MS = 5000
 const SYSTEM_CALL_MAX_BYTES = 4096
 
 export interface ContainmentCommand {
+  /** Independent deadline for the service manager if the caller disappears. */
+  timeoutMs?: number
   cmd: string
   args: string[]
   cwd: string
@@ -73,6 +75,51 @@ export interface SystemdContainmentIo {
   readFile(file: string): string
   run(cmd: string, args: string[]): SystemOutcome | Promise<SystemOutcome>
   randomId(): string
+}
+
+const DAEMON_SERVICE = 'closeyourit-automator.service'
+let managedDaemon = false
+
+/** The sole MainPID runs this before registering or scheduling anything. A legacy scope has
+ * no owner marker: leave it alone and refuse work until it can be accounted for. */
+export async function recoverDaemonScopes(io: SystemdContainmentIo): Promise<boolean> {
+  if (io.platform !== 'linux') return false
+  const membership = io.readFile('/proc/self/cgroup').split('\n').find(line => line.startsWith('0::/'))
+  if (!membership) throw new Error('Cannot verify daemon cgroup membership')
+  if (!membership.endsWith('/' + DAEMON_SERVICE)) return false
+  if (!io.trustedExecutable(io.systemctl)) throw new Error('Untrusted systemctl')
+  const owner = await io.run(io.systemctl, ['--user', 'show', '--property=MainPID', '--value', DAEMON_SERVICE])
+  if (owner.status !== 0 || owner.stdout.trim() !== String(process.pid)) throw new Error('Cannot verify daemon ownership')
+
+  async function inventory(): Promise<string[]> {
+    const result = await io.run(io.systemctl, [
+      '--user', 'list-units', '--plain', '--all', '--full', '--no-legend', '--no-pager', 'automator-action-*.scope',
+    ])
+    if (result.status !== 0) throw new Error('Cannot list session scopes')
+    const stale: string[] = []
+    for (const line of result.stdout.split('\n')) {
+      if (!line.trim()) continue
+      const [unit, load, state, sub] = line.trim().split(/\s+/)
+      if (!unit || !/^automator-action-(?:manual-|daemon-)?[a-f0-9]{32}\.scope$/.test(unit) || load !== 'loaded' || !sub) {
+        throw new Error('Unexpected session scope inventory')
+      }
+      if (unit.startsWith('automator-action-manual-') || (state === 'inactive' && sub === 'dead')) continue
+      if (!unit.startsWith('automator-action-daemon-')) throw new Error('Legacy session ownership is unknown')
+      stale.push(unit)
+    }
+    return stale
+  }
+
+  for (const unit of await inventory()) {
+    const stopped = await io.run(io.systemctl, ['--user', 'stop', unit])
+    if (stopped.status !== 0) throw new Error('Cannot stop previous daemon session')
+  }
+  if ((await inventory()).length) throw new Error('Previous daemon session still present')
+  return true
+}
+
+export async function initializeDaemonScopes(): Promise<void> {
+  managedDaemon = await recoverDaemonScopes(defaultSystemdContainmentIo())
 }
 
 function defaultTrustedExecutable(candidate: string): boolean {
@@ -200,7 +247,11 @@ export function createSystemdContainmentBackend(
       const limits = limitProperties(command.limits)
       const id = io.randomId()
       if (!/^[a-f0-9]{32}$/.test(id)) throw new Error('identita containment non valida')
-      const unit = `automator-action-${id}.scope`
+      const timeoutMs = command.timeoutMs ?? 300_000
+      if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > Number.MAX_SAFE_INTEGER - 1000) {
+        throw new Error('Invalid session timeout')
+      }
+      const unit = `automator-action-${managedDaemon ? 'daemon' : 'manual'}-${id}.scope`
       let observedControlGroup: string | null = null
 
       const show = async (): Promise<{loadState: string; controlGroup: string}> => {
@@ -227,7 +278,9 @@ export function createSystemdContainmentBackend(
           args: [
             '--user', '--scope', '--quiet', '--collect', '--expand-environment=no', `--unit=${unit}`,
             '--property=KillMode=control-group', '--property=SendSIGKILL=yes',
-            '--property=TimeoutStopSec=1ms', ...limits, '--', command.cmd, ...command.args,
+            '--property=TimeoutStopSec=1ms',
+            // Allow the executor to report its timeout first, even if systemd started its clock earlier.
+            `--property=RuntimeMaxSec=${timeoutMs + 1000}ms`, ...limits, '--', command.cmd, ...command.args,
           ],
         },
         async signal(signal) {

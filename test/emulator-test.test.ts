@@ -798,7 +798,7 @@ describe('defaultEmulatorIo (process layer, fake clock)', () => {
       const pending = machine.runContained(BWRAP, ['--ro-bind', '/', '/'], {timeoutMs: 1000, cwd: '/w', env: {PATH: '/bin'}})
       await vi.advanceTimersByTimeAsync(0)
       expect(containment.prepare).toHaveBeenCalledWith({
-        cmd: BWRAP, args: ['--ro-bind', '/', '/'], cwd: '/w', limits: {memoryMax: '50%', cpuQuota: '200%'},
+        cmd: BWRAP, args: ['--ro-bind', '/', '/'], cwd: '/w', timeoutMs: 1000, limits: {memoryMax: '50%', cpuQuota: '200%'},
       })
       expect(spawn).toHaveBeenCalledWith('/usr/bin/systemd-run', handle.command.args, expect.objectContaining({env: {PATH: '/bin'}}))
       child.emit('close', 0)

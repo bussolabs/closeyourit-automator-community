@@ -222,7 +222,7 @@ async function executeSetup(input: RepositorySetupInput, scratch: string, tools:
   if (!available.available) throw new RepositorySetupError('isolation', 'Strong containment is unavailable')
   // Mount entire runtime roots to make relative libraries available, while PATH contains only their bin folders.
   const args = setupSandboxArgs(input.cwd, scratch, input.setup.run, input.setup.network, tools)
-  const handle = await backend.prepare({cmd: '/usr/bin/bwrap', args, cwd: input.cwd, limits: buildLimits(os.availableParallelism())})
+  const handle = await backend.prepare({cmd: '/usr/bin/bwrap', args, cwd: input.cwd, timeoutMs: input.setup.timeout * 1000, limits: buildLimits(os.availableParallelism())})
   let timedOut = false
   let diagnostic = ''
   let code: number | null = null

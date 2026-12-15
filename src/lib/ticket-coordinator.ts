@@ -135,6 +135,8 @@ export interface TicketDetail extends TicketContent {
    * the authoritative order around it. Without it a retry found its own open PR and declared the work done.
    */
   reworkFindings?: string
+  /** Selected PR threads are user feedback, never votes in automated review arbitration. */
+  githubReviewThreads?: string
   /**
    * CYAU-297 — the tickets of the same group already approved, already filtered and capped. Untrusted: written by a
    * machine, it reaches the session only inside a delimited block.

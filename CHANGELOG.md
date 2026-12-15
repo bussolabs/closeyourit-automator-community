@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.73.4] - 2026-12-15
+
+### Added
+
+- L’agente riceve fino a dieci discussioni GitHub scelte sul ticket. Ricontrolla i commenti superati, chiede chiarimenti se le richieste si contraddicono e lascia all’app la chiusura delle discussioni (CYRA-1136).
+
+### Fixed
+
+- systemd limita la durata delle sessioni anche se il demone si ferma. Al riavvio il servizio controlla le sessioni precedenti e lascia intatte quelle manuali. Se non può verificare a chi appartengono, non avvia altro lavoro (CYAU-314).
+
 ## [0.73.3] - 2026-12-15
 
 ### Fixed

@@ -4,6 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import {spawnSync} from 'node:child_process'
 import {
+  recoverDaemonScopes,
   createStrongContainmentBackend,
   createSystemdContainmentBackend,
   defaultSystemdContainmentIo,
@@ -65,18 +66,86 @@ describe('systemd strong containment', () => {
     await expect(backend.available()).resolves.toEqual({available: true})
 
     const handle = await backend.prepare(command)
-    expect(handle.identity).toBe('automator-action-0123456789abcdef0123456789abcdef.scope')
+    expect(handle.identity).toBe('automator-action-manual-0123456789abcdef0123456789abcdef.scope')
     expect(handle.command).toEqual({
       cmd: '/usr/bin/systemd-run',
       cwd: '/repo',
       args: [
         '--user', '--scope', '--quiet', '--collect', '--expand-environment=no',
-        '--unit=automator-action-0123456789abcdef0123456789abcdef.scope',
+        '--unit=automator-action-manual-0123456789abcdef0123456789abcdef.scope',
         '--property=KillMode=control-group', '--property=SendSIGKILL=yes',
-        '--property=TimeoutStopSec=1ms', '--', '/trusted/sh', '-c', 'echo "$HOME"',
+        '--property=TimeoutStopSec=1ms', '--property=RuntimeMaxSec=301000ms', '--', '/trusted/sh', '-c', 'echo "$HOME"',
       ],
     })
     expect(calls.filter((args) => args.includes('--version'))).toHaveLength(1)
+  })
+
+  it('hands systemd a finite deadline independent of the executor', async () => {
+    const backend = createSystemdContainmentBackend(fakeIo().io)
+    const handle = await backend.prepare({...command, timeoutMs: 42_500})
+    expect(handle.command.args).toContain('--property=RuntimeMaxSec=43500ms')
+    for (const timeoutMs of [0, -1, NaN, Infinity, Number.MAX_SAFE_INTEGER]) {
+      await expect(backend.prepare({...command, timeoutMs})).rejects.toThrow(/timeout/)
+    }
+  })
+
+  it('recovers only managed sessions before admitting new work', async () => {
+    const id = 'a'.repeat(32)
+    const old = 'automator-action-daemon-' + id + '.scope'
+    const manual = 'automator-action-manual-' + id + '.scope'
+    const stops: string[] = []
+    const {io} = fakeIo({
+      readFile: () => '0::/user.slice/app.slice/closeyourit-automator.service\n',
+      run: (_, args) => {
+        if (args.includes('show')) return {status: 0, stdout: String(process.pid)}
+        if (args.includes('list-units')) return {status: 0, stdout: [manual, ...(stops.length ? [] : [old])].map(unit => unit + ' loaded active running').join('\n')}
+        stops.push(args.at(-1)!)
+        return {status: 0, stdout: ''}
+      },
+    })
+    await expect(recoverDaemonScopes(io)).resolves.toBe(true)
+    expect(stops).toEqual([old])
+  })
+
+  it('fails closed on unknown ownership, uncertain inventory or a surviving scope', async () => {
+    const old = 'automator-action-daemon-' + 'b'.repeat(32) + '.scope loaded active running'
+    for (const inventory of [null, 'unexpected', old, old.replace('daemon-', '')]) {
+      const {io} = fakeIo({
+        readFile: () => '0::/app.slice/closeyourit-automator.service',
+        run: (_, args) => {
+          if (args.includes('show')) return {status: 0, stdout: String(process.pid)}
+          if (args.includes('list-units')) return {status: inventory === null ? 1 : 0, stdout: inventory ?? ''}
+          return {status: 0, stdout: ''}
+        },
+      })
+      await expect(recoverDaemonScopes(io)).rejects.toThrow()
+    }
+  })
+
+  it('refuses recovery from a secondary process in the same service', async () => {
+    const {io} = fakeIo({
+      readFile: () => '0::/app.slice/closeyourit-automator.service',
+      run: () => ({status: 0, stdout: String(process.pid + 1)}),
+    })
+    await expect(recoverDaemonScopes(io)).rejects.toThrow(/ownership/)
+  })
+
+  it('refuses to start if a stale scope cannot be stopped', async () => {
+    const {io} = fakeIo({
+      readFile: () => '0::/app.slice/closeyourit-automator.service',
+      run: (_, args) => {
+        if (args.includes('show')) return {status: 0, stdout: String(process.pid)}
+        if (args.includes('list-units')) return {status: 0, stdout: 'automator-action-daemon-' + 'a'.repeat(32) + '.scope loaded active running'}
+        return {status: 1, stdout: ''}
+      },
+    })
+    await expect(recoverDaemonScopes(io)).rejects.toThrow(/stop/)
+  })
+
+  it('does not stop scopes from a command outside the managed service', async () => {
+    const {io, calls} = fakeIo({readFile: () => '0::/app.slice/terminal.scope'})
+    await expect(recoverDaemonScopes(io)).resolves.toBe(false)
+    expect(calls).toEqual([])
   })
 
   it('applies memory and CPU limits to the cgroup, and refuses a malformed one (CYAU-295)', async () => {
@@ -268,6 +337,17 @@ it.runIf(requireRealStrong)('Linux CI really exposes systemd --user for the stro
 })
 
 describe.runIf(realStrongAvailable)('systemd strong containment reale', () => {
+  it('ends a real scope without an executor timer or cleanup signal', async () => {
+    const handle = await realSystemd.prepare({cmd: '/bin/sh', args: ['-c', 'echo started; exec sleep 15'], cwd: '/', timeoutMs: 500})
+    const started = Date.now()
+    const result = spawnSync(handle.command.cmd, handle.command.args, {encoding: 'utf8', timeout: 9000})
+    expect(result.error).toBeUndefined()
+    expect(result.stdout.trim()).toBe('started')
+    expect(result.status).not.toBe(0)
+    expect(Date.now() - started).toBeLessThan(9000)
+    await expect(handle.empty()).resolves.toBe(true)
+  }, 15_000)
+
   it('also kills a descendant escaping the PGID with setsid', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-strong-setsid-'))
     expect(spawnSync('git', ['init', '-q', root]).status).toBe(0)
