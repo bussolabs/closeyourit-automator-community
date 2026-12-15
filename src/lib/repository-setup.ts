@@ -9,6 +9,7 @@ import {createStrongContainmentBackend, type StrongContainmentBackend} from './p
 import {type RepositorySetup} from './quality-gate'
 import {RUBY_VERSION_FILE_ENV, TOOL_CONFIG_FILES} from './repo-tools'
 import {redactSecrets} from './secret-redaction'
+import {runGuardedGit} from './ticket-repo-guard'
 import {excludeSetupDirectories} from './workspace'
 
 export interface RepositorySetupInput {
@@ -29,12 +30,13 @@ export class RepositorySetupError extends Error {
   }
 }
 
+// CYAU-323 — through the host's guard: the ticket folder is one a session wrote, and so may be the repository config.
 function git(cwd: string, args: string[]): string {
-  const result = spawnSync('/usr/bin/git', ['-c', 'core.fsmonitor=false', '-C', cwd, ...args], {
-    encoding: 'utf8', timeout: 30_000, maxBuffer: 16 * 1024 * 1024,
-    env: {PATH: '/usr/bin:/bin', HOME: '/nonexistent', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null'},
+  const result = runGuardedGit(args, cwd, {
+    binary: '/usr/bin/git', pathEnv: '/usr/bin:/bin', env: {HOME: '/nonexistent'},
+    timeoutMs: 30_000, maxBuffer: 16 * 1024 * 1024,
   })
-  if (result.error || result.status !== 0) throw new RepositorySetupError('read', 'Cannot read repository objects')
+  if (result.status !== 0) throw new RepositorySetupError('read', 'Cannot read repository objects')
   return result.stdout
 }
 

@@ -2,7 +2,8 @@ import {spawnSync} from 'node:child_process'
 import {z} from 'zod'
 import {type AgentRunResult} from './agent-result'
 import {type CyiStatus} from './state-machine'
-import {isSafeSegment} from './workspace'
+import {isSafeSegment, trustedCredentialHelper} from './workspace'
+import {runGuardedGit, TRUSTED_RECEIVE_PACK} from './ticket-repo-guard'
 import {redactSecrets} from './secret-redaction'
 import {remoteCommandError} from './delivery-errors'
 import {GitHubPrUrlSchema, isGitHubPrUrl} from './github-pr-url'
@@ -576,7 +577,7 @@ export function defaultRunner(cmd: string, args: string[], cwd?: string, timeout
  * sending the code, so the session had already been paid in full and had to be redone from scratch because of
  * an organization configuration (CYAU-174).
  */
-export function defaultOperationalDeliveryProbe(project: string, run: CommandRunner = defaultRunner): DeliveryProbe {
+export function defaultOperationalDeliveryProbe(project: string, run?: CommandRunner): DeliveryProbe {
   let resolved: DeliveryProbe | null = null
   const probe = (): DeliveryProbe => {
     resolved ??= defaultDeliveryProbe({project, run})
@@ -595,6 +596,21 @@ export interface DefaultProbeOptions {
   /** CloseYourIt project key for the `cyi` commands (comment + state transition). */
   project: string
   run?: CommandRunner
+  /** The credential helper of the push (CYAU-323); the host's `gh` by default. */
+  credentialHelper?: () => string | null
+}
+
+/**
+ * CYAU-323 — the push runs on the ticket folder a session wrote: through the host's guard, with the host's credential
+ * helper and the receive program on the command line. An injected runner (tests) receives the same arguments.
+ */
+function pushGit(opts: DefaultProbeOptions): (args: string[], cwd: string, timeout: number) => CommandOutcome {
+  if (opts.run) return (args, cwd, timeout) => opts.run!('git', ['-C', cwd, ...args], undefined, timeout)
+  return (args, cwd, timeout) => runGuardedGit(args, cwd, {
+    network: true,
+    credentialHelper: (opts.credentialHelper ?? trustedCredentialHelper)(),
+    timeoutMs: timeout,
+  })
 }
 
 /**
@@ -604,6 +620,7 @@ export interface DefaultProbeOptions {
  */
 export function defaultDeliveryProbe(opts: DefaultProbeOptions): DeliveryProbe {
   const run = opts.run ?? defaultRunner
+  const push = pushGit(opts)
   const fail = (what: string, outcome: CommandOutcome): never => {
     const detail = outcome.stderr.trim() || outcome.stdout.trim() || `exit ${outcome.status}`
     throw remoteCommandError(ErrorCodes.Deliver.commandFailed, `${what} fallito: ${detail}`, outcome)
@@ -612,7 +629,7 @@ export function defaultDeliveryProbe(opts: DefaultProbeOptions): DeliveryProbe {
   return {
     push({cwd, branch, remote}) {
       // Normal push (never --force): the guard-branch-push guardrail blocks force-push and protected branches anyway.
-      const outcome = run('git', ['-C', cwd, 'push', '--set-upstream', remote, branch], undefined, DELIVERY_NETWORK_TIMEOUT_MS)
+      const outcome = push(['push', TRUSTED_RECEIVE_PACK, '--set-upstream', remote, branch], cwd, DELIVERY_NETWORK_TIMEOUT_MS)
       if (outcome.status !== 0) fail('git push', outcome)
     },
     findPr({cwd, branch, base}) {

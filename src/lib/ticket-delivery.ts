@@ -1,5 +1,4 @@
 import {automatorGitIdentityEnv} from './git-identity'
-import {spawnSync} from 'node:child_process'
 import {realpathSync} from 'node:fs'
 import * as path from 'node:path'
 import {type AgentRunResult} from './agent-result'
@@ -21,6 +20,7 @@ import {
 } from './ticket-evidence'
 import {AutomatorError, ErrorCodes} from '../errors/error-codes'
 import {redactSecrets} from './secret-redaction'
+import {GUARDED_GIT_CONFIG_ARGS, runGuardedGit} from './ticket-repo-guard'
 
 export interface KnowledgeArtifact {
   sourceFile: string
@@ -254,22 +254,13 @@ export async function runTicketDelivery(
 
 export type TicketDeliveryCommandRunner = (args: string[], cwd: string) => {status: number | null; stdout: string; stderr: string}
 
+/**
+ * The host's git on a ticket folder: 15-second cap, the automator identity, and the guard of CYAU-323 (directories
+ * named by the host, no system or user config, program keys pinned, clean environment). Every read after a session
+ * and the delivery commit go through here.
+ */
 export function defaultGitRun(args: string[], cwd: string): {status: number | null; stdout: string; stderr: string} {
-  const result = spawnSync('git', args, {
-    cwd,
-    encoding: 'utf8',
-    timeout: 15_000,
-    killSignal: 'SIGTERM',
-    env: {
-      PATH: process.env.PATH,
-      LANG: process.env.LANG,
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_TERMINAL_PROMPT: '0',
-      ...automatorGitIdentityEnv(),
-    },
-  })
-  return {status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? ''}
+  return runGuardedGit(args, cwd, {timeoutMs: 15_000, env: automatorGitIdentityEnv()})
 }
 
 /**
@@ -433,14 +424,8 @@ export function measureChangeset(
 /** Local Git: no remote, no hook, commit only if the staged tree matches the review byte for byte. */
 export function defaultTicketDeliveryGit(run: TicketDeliveryCommandRunner = defaultGitRun): TicketDeliveryGit {
   const execute = (cwd: string, args: string[], allowedStatuses: readonly (number | null)[] = [0]): string => {
-    const result = run([
-      '--no-pager',
-      '-c', 'core.fsmonitor=false',
-      '-c', 'core.hooksPath=/dev/null',
-      '-c', 'credential.helper=',
-      '-c', 'protocol.allow=never',
-      ...args,
-    ], cwd)
+    // The pinned keys are repeated here so an injected runner keeps them too; the default runner adds the rest of the guard.
+    const result = run([...GUARDED_GIT_CONFIG_ARGS, ...args], cwd)
     if (!allowedStatuses.includes(result.status)) {
       throw new AutomatorError(ErrorCodes.Deliver.commandFailed, `git delivery fallito: ${result.stderr.trim() || `exit ${result.status}`}`, 1)
     }

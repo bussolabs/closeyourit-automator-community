@@ -1,7 +1,7 @@
 import {sessionSettings} from './session-settings'
-import {spawnSync} from 'node:child_process'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import {resolveGitLayout} from './ticket-repo-guard'
 import {type CodexActionT} from './schema'
 import {CODEX_MODEL} from './models'
 import {extractRetryFindings} from './claude'
@@ -207,8 +207,11 @@ export function readCodexEvent(event: Record<string, unknown>): CodexEventSummar
  */
 function ticketGitWritableRoots(cwd: string | undefined): string[] {
   if (!cwd) throw new Error('a Codex write phase needs the ticket worktree as cwd')
-  const probe = spawnSync('git', ['-C', cwd, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], {encoding: 'utf8'})
-  const [gitDir, commonDir] = probe.status === 0 ? probe.stdout.trim().split('\n').map((dir) => fs.realpathSync(dir)) : []
+  // CYAU-323 — the directories the host decided, never the ones the folder's `.git` file names: an earlier session
+  // could have pointed it anywhere, and this list becomes the next session's write permission.
+  const layout = resolveGitLayout(cwd)
+  const gitDir = layout?.gitDir
+  const commonDir = layout?.commonDir
   if (!gitDir || !commonDir || gitDir === commonDir) throw new Error(`not a linked Git worktree: ${cwd}`)
   const roots = [
     gitDir,

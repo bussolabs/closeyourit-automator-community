@@ -79,8 +79,8 @@ function seedRun(runId: string, phases: string[], over: Partial<RunRecord> = {})
 
 beforeEach(() => {
   stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-tr-state-'))
-  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-tr-data-'))
-  repo = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-tr-wt-'))
+  dataDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'automator-tr-data-')))
+  repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'automator-tr-wt-')))
   process.env.AUTOMATOR_STATE_DIR = stateDir
   process.env.AUTOMATOR_DATA_DIR = dataDir
   makeRepo(repo, 'ticket/CYAU-16')
@@ -228,8 +228,12 @@ describe('transition command — punto di lavoro (worktree)', () => {
   })
 
   it('derives the managed worktree from --project and --ticket', async () => {
+    // A real ticket folder: a linked worktree of a managed repository (CYAU-323 — the host resolves its git dirs).
+    const managed = path.join(dataDir, 'repositories', 'acme', 'widget')
+    makeRepo(managed, 'main')
     const wt = path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-16')
-    makeRepo(wt, 'ticket/CYAU-16')
+    fs.mkdirSync(path.dirname(wt), {recursive: true})
+    git(managed, ['worktree', 'add', '-q', '-b', 'ticket/CYAU-16', wt])
     seedRun('run-1', ['ready'])
 
     await runCaptured(Transition, ['run-1', 'implementing', '--project', 'CYAU', '--ticket', 'CYAU-16'])

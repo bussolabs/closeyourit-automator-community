@@ -1,6 +1,7 @@
-import {spawnSync} from 'node:child_process'
 import {type LeaseRecord} from './lease'
 import {latestCheckpoint, type RunRecord} from './state'
+import {runGuardedGit, TRUSTED_UPLOAD_PACK, type GitLayoutOptions} from './ticket-repo-guard'
+import {trustedCredentialHelper} from './workspace'
 
 // Recovery audit of an interrupted run (CYAU-15). Given a run that stopped (host restarted or
 // offline), decides whether to RESUME safely or REPORT for intervention, without ever touching the worktree —
@@ -146,16 +147,25 @@ export interface RecoveryGit {
  * worktree, index nor local branches. If the remote is not reachable the current state is undetermined → null
  * (conservative: never declare "pushed" what we cannot confirm). `git branch -r --contains` then reads
  * the updated tracking refs.
+ *
+ * CYAU-323 — both commands go through the host's guard: the worktree is the one a session just used. The fetch names
+ * `origin` (the upstream a session could repoint is not followed), has a time cap and authenticates with the host's
+ * credential helper, not with the one the repository config names.
  */
-export function defaultRecoveryGit(): RecoveryGit {
+export function defaultRecoveryGit(
+  options: GitLayoutOptions & {credentialHelper?: () => string | null; timeoutMs?: number} = {},
+): RecoveryGit {
+  const {credentialHelper = trustedCredentialHelper, timeoutMs = 120_000, ...layout} = options
   return {
     remoteContains(worktree, commit) {
       // Update the remote refs: without it, the check would use a potentially stale state. Remote
       // unreachable / not a repo → we cannot confirm the current state → null.
-      const fetched = spawnSync('git', ['-C', worktree, 'fetch', '--quiet'], {encoding: 'utf8'})
+      const fetched = runGuardedGit(['fetch', '--quiet', TRUSTED_UPLOAD_PACK, 'origin'], worktree, {
+        ...layout, network: true, credentialHelper: credentialHelper(), timeoutMs,
+      })
       if (fetched.status !== 0) return null
       // `--contains=<commit>` binds the sha to the option: an anomalous commit is never taken for a flag.
-      const res = spawnSync('git', ['-C', worktree, 'branch', '-r', `--contains=${commit}`], {encoding: 'utf8'})
+      const res = runGuardedGit(['branch', '-r', `--contains=${commit}`], worktree, layout)
       if (res.status !== 0) return null // unknown commit (not pushed and not fetchable) → not verifiable
       return res.stdout.trim() !== ''
     },

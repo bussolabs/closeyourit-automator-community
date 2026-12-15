@@ -2,6 +2,7 @@ import {spawnSync} from 'node:child_process'
 import {z} from 'zod'
 import {isGitHubPrUrl} from './github-pr-url'
 import {type RemoteQualityGateConfig} from './quality-gate'
+import {runGuardedGit} from './ticket-repo-guard'
 
 export type GitHubCheckBucket = 'pass' | 'fail' | 'pending' | 'skipping' | 'cancel'
 
@@ -65,7 +66,10 @@ function run(command: string, args: string[], cwd: string, acceptedStatuses: rea
 export function defaultRemoteGateProbe(): RemoteGateProbe {
   return {
     async localHead(cwd) {
-      const sha = run('git', ['rev-parse', 'HEAD'], cwd)
+      // CYAU-323 — the ticket folder a session wrote: its HEAD through the host's guard.
+      const head = runGuardedGit(['rev-parse', 'HEAD'], cwd)
+      if (head.status !== 0) throw new Error('git non disponibile')
+      const sha = head.stdout.trim()
       if (!/^[0-9a-f]{40}$/iu.test(sha)) throw new Error('HEAD locale non interpretabile')
       return sha.toLowerCase()
     },

@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.73.2] - 2026-12-15
+
+### Security
+
+- Le operazioni Git sulla cartella di un ticket verificano le cartelle di lavoro e limitano i programmi esterni consentiti. Se non riescono a verificare la cartella, si fermano (CYAU-323).
+
+- **Il testo del ticket arriva all'agente ripulito e con un tetto.** Prima di entrare nelle istruzioni perde i caratteri invisibili, e oltre 12000 caratteri viene tagliato con un avviso che dice quanti ne mancano. (CYAU-278)
+
+### Fixed
+
+- Prima di riallineare il ramo, la macchina protegge anche i file nuovi e ignorati da Git. Se rischia di sovrascriverli o non riesce a controllare la cartella, si ferma e indica il motivo. I file indipendenti restano al loro posto (CYAU-320).
+
 ## [0.73.1] - 2026-12-15
 
 ### Fixed

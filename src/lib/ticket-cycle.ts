@@ -1,5 +1,4 @@
 import {type AgentRunResult} from './agent-result'
-import {spawnSync} from 'node:child_process'
 import * as fs from 'node:fs'
 import {GATE_BUSY_LABEL, withBusyMarker} from './busy-marker'
 import {defaultCheckpointGit, deriveCheckpoint, type CheckpointGit} from './checkpoint'
@@ -60,6 +59,7 @@ import {
   type RemoteGateResult,
 } from './remote-quality-gate'
 import {redactSecrets} from './secret-redaction'
+import {runGuardedGit} from './ticket-repo-guard'
 import {type TicketAutomationEvidence} from './ticket-evidence'
 import {
   defaultTicketDeliveryGit,
@@ -325,19 +325,15 @@ export interface TicketCycleOptions {
 
 /** Authoritative repository config: `git show <base>:...`, separate argv and no write on the worktree. */
 export function loadQualityGateAtRef(cwd: string, ref: string): QualityGateConfig | null {
-  const base = spawnSync('git', ['-C', cwd, 'rev-parse', '--verify', `${ref}^{commit}`], {
-    encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024,
-  })
-  if (base.error || base.status !== 0) throw new Error('ref base del quality gate non attestabile')
-  const listing = spawnSync('git', ['-C', cwd, 'ls-tree', '--name-only', ref, '--', '.closeyourit/quality-gate.yml'], {
-    encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024,
-  })
-  if (listing.error || listing.status !== 0) throw new RepositorySetupError('configuration', 'Cannot inspect trusted configuration')
+  // CYAU-323 — through the host's guard: the ticket folder is read after a session wrote it.
+  const git = (args: string[]) => runGuardedGit(args, cwd, {timeoutMs: 30_000, maxBuffer: 1024 * 1024})
+  const base = git(['rev-parse', '--verify', `${ref}^{commit}`])
+  if (base.status !== 0) throw new Error('ref base del quality gate non attestabile')
+  const listing = git(['ls-tree', '--name-only', ref, '--', '.closeyourit/quality-gate.yml'])
+  if (listing.status !== 0) throw new RepositorySetupError('configuration', 'Cannot inspect trusted configuration')
   if (!listing.stdout.trim()) return null
-  const result = spawnSync('git', ['-C', cwd, 'show', `${ref}:.closeyourit/quality-gate.yml`], {
-    encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024,
-  })
-  if (result.error || result.status === null) throw new Error('quality gate del ref base non leggibile')
+  const result = git(['show', `${ref}:.closeyourit/quality-gate.yml`])
+  if (result.status === null) throw new Error('quality gate del ref base non leggibile')
   if (result.status !== 0) throw new RepositorySetupError('configuration', 'Cannot read trusted configuration')
   return QualityGateConfigSchema.parse(parseYaml(result.stdout))
 }
@@ -386,6 +382,14 @@ export function encodeUntrustedPromptData(value: unknown): string {
     .replaceAll('<', '\\u003c')
     .replaceAll('>', '\\u003e')
     .replaceAll('&', '\\u0026')
+}
+
+// Unicode format controls include supplementary tags. Keep tabs, newlines and carriage returns.
+const INVISIBLE_CHARACTERS = /[\p{Cf}\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u2028\u2029]/gu
+
+/** Removes the invisible characters from untrusted text before it is enclosed in a prompt delimiter (CYAU-278). */
+export function stripInvisibleCharacters(value: string): string {
+  return value.replace(INVISIBLE_CHARACTERS, '')
 }
 
 const DISAGREEMENT_FIELD_LIMIT = 500

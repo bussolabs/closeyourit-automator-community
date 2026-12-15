@@ -1,5 +1,5 @@
-import {spawnSync} from 'node:child_process'
 import {type Checkpoint, type RunStatus} from './state'
+import {runGuardedGit, type GitLayoutOptions} from './ticket-repo-guard'
 
 // Derivation of a phase checkpoint from the run's worktree (CYAU-12). The state of
 // "where the work is" — branch, HEAD commit, dirty state — lives in git, not in the agent report: here it is
@@ -43,25 +43,28 @@ export function deriveCheckpoint(input: DeriveInput, git: CheckpointGit): Checkp
   }
 }
 
-/** Trimmed stdout of `git -C <worktree> <args>`, or `null` if the command fails (git missing / not a repo). */
-function gitOut(worktree: string, args: string[]): string | null {
-  const res = spawnSync('git', ['-C', worktree, ...args], {encoding: 'utf8'})
+/**
+ * Trimmed stdout of `git <args>` on the worktree, or `null` if the command fails (git missing / not a repo). Through
+ * the host's guard (CYAU-323): these reads run right after a session, on a folder the session could write.
+ */
+function gitOut(worktree: string, args: string[], options: GitLayoutOptions): string | null {
+  const res = runGuardedGit(args, worktree, options)
   if (res.status !== 0) return null
   const out = res.stdout.trim()
   return out === '' ? null : out
 }
 
-/** Real git probes (spawnSync, argv array = no shell). Read-only: never mutates the worktree. */
-export function defaultCheckpointGit(): CheckpointGit {
+/** Real git probes (argv array = no shell, guarded). Read-only: never mutates the worktree. */
+export function defaultCheckpointGit(options: GitLayoutOptions = {}): CheckpointGit {
   return {
     currentBranch(worktree) {
-      return gitOut(worktree, ['rev-parse', '--abbrev-ref', 'HEAD'])
+      return gitOut(worktree, ['rev-parse', '--abbrev-ref', 'HEAD'], options)
     },
     headCommit(worktree) {
-      return gitOut(worktree, ['rev-parse', 'HEAD'])
+      return gitOut(worktree, ['rev-parse', 'HEAD'], options)
     },
     isDirty(worktree) {
-      const res = spawnSync('git', ['-C', worktree, 'status', '--porcelain'], {encoding: 'utf8'})
+      const res = runGuardedGit(['status', '--porcelain'], worktree, options)
       if (res.status !== 0) return null
       return res.stdout.trim() !== ''
     },

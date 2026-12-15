@@ -1,4 +1,5 @@
-import {spawnSync} from 'node:child_process'
+import {runGuardedGit, TRUSTED_UPLOAD_PACK} from './ticket-repo-guard'
+import {trustedCredentialHelper} from './workspace'
 
 /**
  * Triage and planner run read-only in the managed checkout itself, not in a ticket worktree. Nothing else
@@ -14,19 +15,22 @@ type RunGit = (args: string[]) => {ok: boolean; stdout: string}
 // Runs inside the daemon tick: a remote that accepts and then hangs must not stall heartbeat and lease renewals.
 const GIT_TIMEOUT_MS = 120_000
 
+/**
+ * CYAU-323 — the managed checkout's config is one a ticket session can write: every command goes through the host's
+ * guard, and the fetch carries the host's credential helper and upload program instead of the ones the config names.
+ */
 function defaultRunGit(repoDir: string): RunGit {
+  let helper: {value: string | null} | undefined
   return (args) => {
-    const res = spawnSync('git', ['-C', repoDir, ...args], {
-      encoding: 'utf8',
-      env: {...process.env, GIT_TERMINAL_PROMPT: '0'},
-      timeout: GIT_TIMEOUT_MS,
-    })
-    return {ok: res.status === 0, stdout: (res.stdout ?? '').trim()}
+    const network = args[0] === 'fetch'
+    if (network && helper === undefined) helper = {value: trustedCredentialHelper()}
+    const res = runGuardedGit(args, repoDir, {network, credentialHelper: helper?.value ?? null, timeoutMs: GIT_TIMEOUT_MS})
+    return {ok: res.status === 0, stdout: res.stdout.trim()}
   }
 }
 
 export function refreshReadOnlyCheckout(repoDir: string, runGit: RunGit = defaultRunGit(repoDir)): {outcome: CheckoutRefreshOutcome} {
-  if (!runGit(['fetch', 'origin', '--prune']).ok) return {outcome: 'fetch-failed'}
+  if (!runGit(['fetch', TRUSTED_UPLOAD_PACK, 'origin', '--prune']).ok) return {outcome: 'fetch-failed'}
 
   const remoteDefault = runGit(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
   if (!remoteDefault.ok || !remoteDefault.stdout.startsWith('origin/')) return {outcome: 'no-default'}

@@ -5,14 +5,16 @@ import * as path from 'node:path'
 import {repositoriesDir, worktreesDir} from './paths'
 import {normalizeGitHubRemote, readGitHubAliases} from './discover'
 import {isTrustedBaseCommit} from './state'
+import {automatorGitIdentityEnv} from './git-identity'
+import {runGuardedGit, TRUSTED_UPLOAD_PACK, type GuardedGitSpawn} from './ticket-repo-guard'
 import {AutomatorError, ErrorCodes} from '../errors/error-codes'
 
 // Management of checkouts and worktrees in an Automator directory (CYAU-11). The automator does NOT work in the
 // operator's personal repositories: it keeps its own checkouts in `repositories/<owner>/<repo>` and an
 // ISOLATED worktree for each ticket in `worktrees/<project>/<ticket>`. The preparation is additive and
 // idempotent: it clones the repo only if missing, adds the worktree only if missing, otherwise REUSES the
-// existing ones. It never runs reset/clean/remove → it does not delete work not yet integrated; before every
-// attempt it aligns the ticket branch with its GitHub copy, stopping instead of choosing on a conflict. It prevents
+// existing ones. Alignment protects unsaved files before changing the tree. Conflicting committed work is
+// backed up before a guarded reset to the remote; failed safety reads or aborts stop recovery. It prevents
 // nested worktrees (never a worktree inside the repository tree). Pure with respect to git/fs: every command
 // lives behind `WorkspaceGit`, injectable in tests.
 
@@ -164,7 +166,10 @@ export interface WorkspaceGit {
    * Aligns the checked-out ticket branch with `origin/<branch>` as last fetched (CYAU-270): fast-forward when only
    * behind, untouched when ahead, local commits replayed on top of the remote ones when both moved (joined with a
    * merge commit instead when they contain a merge, whose own changes a replay would drop). Never drops local work:
-   * on a conflict, or uncommitted changes in the way, it undoes everything and throws `diverged`.
+   * on a conflict, or uncommitted changes in the way, it undoes everything and throws `diverged`. Uncommitted changes
+   * include the files never saved that GitHub's copy would bring in under the same name, or where it needs a folder
+   * (CYAU-320), ignored ones too;
+   * a working tree whose state cannot be read is never taken for a clean one.
    */
   alignTicketBranch(worktreeDir: string, branch: string): BranchAlignment
   /** Raw origin URL; null if missing/not queryable. */
@@ -443,6 +448,15 @@ export function resolveGhBinary(spawn: typeof spawnSync = spawnSync): string | n
   return viaMise.status === 0 && path.basename(installed) === 'gh' ? installed : null
 }
 
+/**
+ * CYAU-323 — the credential helper the host's own network commands use, chosen here and passed on the command line:
+ * the one in the repository config is ignored, because a session can rewrite it. null when `gh` is not found.
+ */
+export function trustedCredentialHelper(): string | null {
+  const gh = resolveGhBinary()
+  return gh ? `!${gh} auth git-credential` : null
+}
+
 // The helper older releases wrote by following the mise shim (see resolveGhBinary): ours, and broken.
 const BROKEN_MISE_HELPER = /^!\S*\/mise auth git-credential$/
 
@@ -573,7 +587,7 @@ const MANAGED_IGNORE_END = '# <<< closeyourit-automator (CYAU-142) <<<'
 /** Trusted setup outputs must not enter ticket commits. Append-only keeps concurrent declarations intact. */
 export function excludeSetupDirectories(repoPath: string, directories: string[]): void {
   if (directories.length === 0) return
-  const result = spawnSync('git', ['-C', repoPath, 'rev-parse', '--git-path', 'info/exclude'], {encoding: 'utf8', timeout: 30_000})
+  const result = runGuardedGit(['rev-parse', '--git-path', 'info/exclude'], repoPath, {repository: repoPath})
   if (result.status !== 0 || !result.stdout.trim()) throw new Error('Cannot exclude repository setup outputs')
   const raw = result.stdout.trim()
   const file = path.resolve(repoPath, raw)
@@ -610,11 +624,7 @@ export function composeManagedIgnore(existing: string | null): {content: string;
  * The test seam: the shape of `spawnSync` reduced to what is needed here. Injecting it allows verifying
  * that every command starts with a time cap and without interactive prompts, without touching the real network.
  */
-export type GitSpawnSync = (
-  file: string,
-  args: string[],
-  options: {encoding: 'utf8'; env: NodeJS.ProcessEnv; timeout: number},
-) => {status: number | null; stderr: string | null; stdout: string | null}
+export type GitSpawnSync = GuardedGitSpawn
 
 /**
  * These commands are SYNCHRONOUS and some (clone, fetchOrigin, defaultRemoteBranch) talk to the network inside
@@ -624,10 +634,6 @@ export type GitSpawnSync = (
  */
 const GIT_TIMEOUT_MS = 120_000
 
-/** `GIT_TERMINAL_PROMPT=0`: without credentials git fails immediately instead of waiting for a password nobody will type. */
-function gitEnvironment(): NodeJS.ProcessEnv {
-  return {...process.env, GIT_TERMINAL_PROMPT: '0'}
-}
 
 function parseWorktreeInfo(raw: string, expectedPath: string): {branch: string | null; detached: boolean} | null {
   const canonicalExpected = fs.realpathSync(expectedPath)
@@ -655,14 +661,27 @@ function parseWorktreeInfo(raw: string, expectedPath: string): {branch: string |
  * Real git/fs probes (node:fs + git via spawnSync, argv array = no shell). A checkout is one if it has
  * `.git` (a directory in the clone, a file in worktrees). clone/addWorktree create the parent dirs and throw
  * `AutomatorError` on failure (git stderr in the message).
+ *
+ * CYAU-323 — every command goes through the host's guard (`runGuardedGit`): directories named by the host, no system
+ * or user config, the program keys pinned, a clean environment. The ones that talk to the remote also carry the host's
+ * credential helper, resolved once per instance; `GIT_TERMINAL_PROMPT=0` makes a missing credential fail at once.
  */
 export function defaultWorkspaceGit(
   spawn: GitSpawnSync = spawnSync as unknown as GitSpawnSync,
   timeoutMs: number = GIT_TIMEOUT_MS,
+  credentialHelper: () => string | null = trustedCredentialHelper,
 ): WorkspaceGit {
-  const runGit = (args: string[]): {ok: boolean; stdout: string; stderr: string} => {
-    const res = spawn('git', args, {encoding: 'utf8', env: gitEnvironment(), timeout: timeoutMs})
-    return {ok: res.status === 0, stdout: res.stdout ?? '', stderr: res.stderr ?? ''}
+  let helper: {value: string | null} | undefined
+  const runGit = (dir: string | null, args: string[], network = false): {ok: boolean; stdout: string; stderr: string} => {
+    if (network && helper === undefined) helper = {value: credentialHelper()}
+    const res = runGuardedGit(args, dir, {
+      spawn,
+      timeoutMs,
+      network,
+      credentialHelper: helper?.value ?? null,
+      env: automatorGitIdentityEnv(),
+    })
+    return {ok: res.status === 0, stdout: res.stdout, stderr: res.stderr}
   }
 
   return {
@@ -676,25 +695,30 @@ export function defaultWorkspaceGit(
     clone(url, dest) {
       fs.mkdirSync(path.dirname(dest), {recursive: true})
       // `--` separates the options from the operands: a url/dest starting with `-` is NEVER taken for a flag.
-      const r = runGit(['clone', '--', url, dest])
+      const r = runGit(null, ['clone', '--', url, dest], true)
       if (!r.ok) throw new AutomatorError(ErrorCodes.Workspace.gitFailed, `git clone fallito: ${r.stderr.trim() || url}`, 1)
     },
     hasBranch(repoDir, branch) {
       // The ref is namespaced (`refs/heads/…`) → never interpretable as an option even with anomalous branches.
-      return runGit(['-C', repoDir, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok
+      return runGit(repoDir, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok
     },
     fetchOrigin(repoDir) {
       // Only refs and objects: worktrees, index and local branches stay intact.
-      const r = runGit(['-C', repoDir, 'fetch', 'origin', '--tags', '--prune'])
+      const r = runGit(repoDir, ['fetch', TRUSTED_UPLOAD_PACK, 'origin', '--tags', '--prune'], true)
       if (!r.ok) throw new AutomatorError(ErrorCodes.Workspace.gitFailed, `git fetch fallito: ${r.stderr.trim()}`, 1)
     },
     defaultRemoteBranch(repoDir) {
       // `refs/remotes/origin/HEAD` is written by `git clone`; if missing (old clone, or removed by a
-      // prune) it is rebuilt by querying the remote once, instead of guessing "main".
-      const read = () => runGit(['-C', repoDir, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
+      // prune) it is rebuilt by querying the remote once, instead of guessing "main". The question is an `ls-remote`
+      // and not `remote set-head --auto`, which has no way to override the upload program the config names (CYAU-323).
+      const read = () => runGit(repoDir, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
       let r = read()
       if (!r.ok) {
-        runGit(['-C', repoDir, 'remote', 'set-head', 'origin', '--auto'])
+        const head = runGit(repoDir, ['ls-remote', TRUSTED_UPLOAD_PACK, '--symref', 'origin', 'HEAD'], true)
+        const name = head.ok ? /^ref: refs\/heads\/(\S+)\tHEAD$/mu.exec(head.stdout)?.[1] : undefined
+        if (name && runGit(repoDir, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${name}`]).ok) {
+          runGit(repoDir, ['symbolic-ref', 'refs/remotes/origin/HEAD', `refs/remotes/origin/${name}`])
+        }
         r = read()
       }
       const ref = r.ok ? r.stdout.trim() : ''
@@ -706,14 +730,14 @@ export function defaultWorkspaceGit(
       const name = ref.slice('origin/'.length)
       const wanted = name === 'HEAD' ? 'HEAD' : `refs/heads/${name}`
       // Same cap as every other network command (GIT_TIMEOUT_MS): a server that goes silent is a failed question.
-      const answer = runGit(['-C', repoDir, 'ls-remote', 'origin', wanted])
+      const answer = runGit(repoDir, ['ls-remote', TRUSTED_UPLOAD_PACK, 'origin', wanted], true)
       if (!answer.ok) return null
       // `ls-remote` matches patterns by their tail: only the exact name counts, and only once.
       const matches = answer.stdout.split('\n').map((line) => line.split('\t')).filter((fields) => fields[1]?.trim() === wanted)
       const commit = matches.length === 1 ? matches[0][0].trim() : ''
       if (!isTrustedBaseCommit(commit)) return null
       // Trusted only once the commit itself is here: nothing can start from, or be compared with, a missing object.
-      return runGit(['-C', repoDir, 'cat-file', '-e', `${commit}^{commit}`]).ok ? commit : null
+      return runGit(repoDir, ['cat-file', '-e', `${commit}^{commit}`]).ok ? commit : null
     },
     addWorktree(repoDir, worktreeDir, branch, createBranch, startPoint) {
       fs.mkdirSync(path.dirname(worktreeDir), {recursive: true})
@@ -723,19 +747,18 @@ export function defaultWorkspaceGit(
       // repository config lock. Two tickets prepared at once on one host raced for it and the loser was left
       // with a branch and no worktree. Nothing reads that upstream: the delivery pushes with `--set-upstream`.
       const args = createBranch
-        ? ['-C', repoDir, 'worktree', 'add', '--no-track', '-b', branch, '--', worktreeDir, ...(startPoint ? [startPoint] : [])]
-        : ['-C', repoDir, 'worktree', 'add', '--', worktreeDir, branch]
-      const r = runGit(args)
+        ? ['worktree', 'add', '--no-track', '-b', branch, '--', worktreeDir, ...(startPoint ? [startPoint] : [])]
+        : ['worktree', 'add', '--', worktreeDir, branch]
+      const r = runGit(repoDir, args)
       if (!r.ok) throw new AutomatorError(ErrorCodes.Workspace.gitFailed, `git worktree add fallito: ${r.stderr.trim() || branch}`, 1)
     },
     alignTicketBranch(worktreeDir, branch) {
-      // Same criterion as the read-only checkout refresh (checkout-refresh.ts): move forward only when it is
-      // safe, never reset. The remote ref is namespaced, so an anomalous branch name is never taken for a flag.
+      // The remote ref is namespaced, so an anomalous branch name is never taken for a flag.
       const remote = `refs/remotes/origin/${branch}`
-      const inWorktree = (args: string[]) => runGit(['-C', worktreeDir, ...args])
-      const diverged = (reason: string, detail: string) => new AutomatorError(
+      const inWorktree = (args: string[]) => runGit(worktreeDir, args)
+      const diverged = (reason: string, detail: string, unchanged = true) => new AutomatorError(
         ErrorCodes.Workspace.diverged,
-        `Il branch ${branch} non si allinea alla sua copia su GitHub: ${reason}. La copia locale resta com'era${detail ? ` (${detail.split('\n')[0]})` : ''}`,
+        `Cannot align branch ${branch} with GitHub: ${reason}${detail ? ` (${detail.split('\n')[0]})` : ''}. ${unchanged ? 'The local copy remains unchanged.' : 'Inspect the local copy before retrying.'}`,
         1,
       )
 
@@ -744,11 +767,12 @@ export function defaultWorkspaceGit(
       // GitHub is never rewritten), and the branch starts again from GitHub's copy, so the next attempt can work
       // instead of stopping on a conflict nobody asked for.
       const followRemote = (): BranchAlignment => {
+        checkSafety(true)
         const backup = `refs/automator-backup/${branch}/${Date.now()}`
         const saved = inWorktree(['update-ref', backup, 'HEAD'])
-        if (!saved.ok) throw diverged('i commit locali e quelli su GitHub non si combinano e il backup locale non riesce', saved.stderr.trim())
+        if (!saved.ok) throw diverged('local and remote commits conflict and the local backup failed', saved.stderr.trim())
         const reset = inWorktree(['reset', '--hard', '--quiet', remote])
-        if (!reset.ok) throw diverged('i commit locali e quelli su GitHub non si combinano e il ritorno alla copia di GitHub non riesce', reset.stderr.trim())
+        if (!reset.ok) throw diverged('local and remote commits conflict and restoring the remote copy failed', reset.stderr.trim(), false)
         return 'reset-to-remote'
       }
 
@@ -760,26 +784,81 @@ export function defaultWorkspaceGit(
         return head === inWorktree(['rev-parse', remote]).stdout.trim() ? 'up-to-date' : 'ahead'
       }
 
+      const read = (args: string[], label: string): string => {
+        const result = inWorktree(args)
+        if (!result.ok) throw diverged(`cannot read ${label}`, result.stderr.trim())
+        return result.stdout
+      }
+      const paths = (output: string): string[] => output.split('\0').filter(Boolean)
+      const checkSafety = (requireClean: boolean): void => {
+        const status = read(['status', '--porcelain', '--untracked-files=no'], 'working tree status')
+        if (requireClean && status.trim() !== '') throw diverged('working tree has unsaved tracked changes', '')
+        const targets = paths(read(['ls-tree', '-r', '--name-only', '-z', remote], 'remote files'))
+        // Replay can create and then delete a path absent from both final trees. Include every local
+        // commit's changed paths, not just the net diff. Merge parents are inspected separately.
+        const commits = read(['rev-list', `${remote}..HEAD`], 'local history').trim().split('\n').filter(Boolean)
+        for (const commit of commits) {
+          targets.push(...paths(read(['diff-tree', '--root', '-m', '-r', '--no-commit-id', '--name-only',
+            '--no-renames', '-z', commit], 'intermediate paths')))
+        }
+        // Collapse untracked directories, including ignored dependency trees, instead of filling the
+        // subprocess buffer with every installed file. Descend only where a target shares a directory;
+        // sharing a directory alone is not a collision. NUL separators preserve unusual names.
+        const pending = ['']
+        while (pending.length > 0) {
+          const prefix = pending.pop()!
+          let entries: string[]
+          if (prefix === '') {
+            entries = paths(read(['ls-files', '--others', '--directory', '--no-empty-directory', '-z'], 'untracked files'))
+          } else {
+            // Git collapsed this wholly untracked directory. Inspect only its immediate children,
+            // never following symlinks or expanding unrelated dependency subtrees.
+            try {
+              entries = fs.readdirSync(path.join(worktreeDir, prefix), {withFileTypes: true})
+                .map(entry => entry.name + (entry.isDirectory() ? '/' : ''))
+            } catch {
+              throw diverged(`cannot read untracked directory: ${JSON.stringify(prefix)}`, '')
+            }
+          }
+          for (const entry of entries) {
+            const directory = entry.endsWith('/')
+            const file = prefix + (directory ? entry.slice(0, -1) : entry)
+            const replaced = targets.some(target => file === target || file.startsWith(`${target}/`))
+            const containsTarget = targets.some(target => target.startsWith(`${file}/`))
+            if (replaced || (!directory && containsTarget)) {
+              throw diverged(`unsaved file could be replaced: ${JSON.stringify(file)}`, '')
+            }
+            if (directory && containsTarget) pending.push(`${file}/`)
+          }
+        }
+      }
+
+      checkSafety(false)
+
       if (inWorktree(['merge-base', '--is-ancestor', 'HEAD', remote]).ok) {
         // Uncommitted changes survive a fast-forward; git refuses it, touching nothing, only if they are in the way.
         // `--no-autostash` overrides `merge.autoStash`: stashing them would let the move succeed with conflicted files.
         const ff = inWorktree(['merge', '--ff-only', '--no-autostash', '--quiet', remote])
-        if (!ff.ok) throw diverged('avanzare toccherebbe modifiche non salvate nella cartella di lavoro', ff.stderr.trim())
+        if (!ff.ok) throw diverged('fast-forward would touch unsaved working tree changes', ff.stderr.trim())
         return 'fast-forwarded'
       }
 
       // Both sides have new commits: the local ones are replayed on top of GitHub's. Rewriting with uncommitted
       // changes around could lose them, so the attempt stops instead of stashing them away.
-      if (inWorktree(['status', '--porcelain', '--untracked-files=no']).stdout.trim() !== '') {
-        throw diverged('entrambe le copie hanno commit nuovi e la cartella di lavoro ha modifiche non salvate', '')
+      // A status that cannot be read says nothing about the working tree: it is never taken for a clean one.
+      const status = inWorktree(['status', '--porcelain', '--untracked-files=no'])
+      if (!status.ok) throw diverged('cannot read working tree status', status.stderr.trim())
+      if (status.stdout.trim() !== '') {
+        throw diverged('both copies have new commits and the working tree has unsaved changes', '')
       }
 
       // A replay drops merge commits, and with them whatever only they carry (a conflict resolution, an edit made
       // while merging): a local history with a merge is joined to GitHub's with a merge commit, rewriting nothing.
-      if (inWorktree(['rev-list', '--merges', '--max-count=1', `${remote}..HEAD`]).stdout.trim() !== '') {
+      if (read(['rev-list', '--merges', '--max-count=1', `${remote}..HEAD`], 'local merges').trim() !== '') {
         const merge = inWorktree(['merge', '--no-ff', '--no-edit', '--no-autostash', '--quiet', remote])
         if (!merge.ok) {
-          inWorktree(['merge', '--abort'])
+          const abort = inWorktree(['merge', '--abort'])
+          if (!abort.ok) throw diverged('merge abort failed; recovery stopped', abort.stderr.trim(), false)
           return followRemote()
         }
 
@@ -789,31 +868,32 @@ export function defaultWorkspaceGit(
       const rebase = inWorktree(['rebase', '--no-autostash', '--quiet', remote])
       if (!rebase.ok) {
         // Conflict (or anything else): undo first, so nothing half-applied is left around.
-        inWorktree(['rebase', '--abort'])
+        const abort = inWorktree(['rebase', '--abort'])
+        if (!abort.ok) throw diverged('rebase abort failed; recovery stopped', abort.stderr.trim(), false)
         return followRemote()
       }
 
       return 'rebased'
     },
     remoteUrl(checkoutDir) {
-      const result = runGit(['-C', checkoutDir, 'remote', 'get-url', 'origin'])
+      const result = runGit(checkoutDir, ['remote', 'get-url', 'origin'])
       const remote = result.stdout.trim()
       return result.ok && remote.length > 0 ? remote : null
     },
     worktreeInfo(repoDir, worktreeDir) {
-      const result = runGit(['-C', repoDir, 'worktree', 'list', '--porcelain', '-z'])
+      const result = runGit(repoDir, ['worktree', 'list', '--porcelain', '-z'])
       return result.ok ? parseWorktreeInfo(result.stdout, worktreeDir) : null
     },
     currentBranch(worktreeDir) {
-      const result = runGit(['-C', worktreeDir, 'symbolic-ref', '--quiet', '--short', 'HEAD'])
+      const result = runGit(worktreeDir, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
       const branch = result.stdout.trim()
       return result.ok && branch.length > 0 ? branch : null
     },
     setLocalConfig(repoDir, key, value) {
-      runGit(['-C', repoDir, 'config', '--local', key, value])
+      runGit(repoDir, ['config', '--local', key, value])
     },
     localConfig(repoDir, key) {
-      const result = runGit(['-C', repoDir, 'config', '--local', '--get', key])
+      const result = runGit(repoDir, ['config', '--local', '--get', key])
       const value = result.stdout.trim()
       return result.ok && value.length > 0 ? value : null
     },
@@ -824,7 +904,7 @@ export function defaultWorkspaceGit(
       // `rev-parse --git-path info/exclude` resolves the correct path even for non-standard layouts; for a
       // clone it is `<repoDir>/.git/info/exclude`, common to all worktrees. Best-effort like `fetchOrigin`: a
       // non-queryable repo must not make the preparation fail (prepareWorkspace would already fail elsewhere).
-      const resolved = runGit(['-C', repoDir, 'rev-parse', '--git-path', 'info/exclude'])
+      const resolved = runGit(repoDir, ['rev-parse', '--git-path', 'info/exclude'])
       if (!resolved.ok) return
       const raw = resolved.stdout.trim()
       if (raw === '') return

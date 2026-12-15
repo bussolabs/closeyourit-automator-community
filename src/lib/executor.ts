@@ -1,6 +1,5 @@
 import {AUTOMATOR_GIT_IDENTITY} from './git-identity'
 import {spawn as nodeSpawn} from 'node:child_process'
-import {spawnSync} from 'node:child_process'
 import {createHash, randomUUID} from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
@@ -20,6 +19,7 @@ import {ErrorCodes} from '../errors/error-codes'
 import {codexHomeDir, guardrailsSettingsPath} from './paths'
 import {activeManagedGuardrailPaths} from './managed-service'
 import {redactSecrets, redactSecretsAtTruncation} from './secret-redaction'
+import {runGuardedGit} from './ticket-repo-guard'
 import {RUBY_VERSION_FILE_ENV} from './repo-tools'
 import {CYI_AUTH_ENV, GITHUB_TOKEN_ENV, isManagedSecretEnv, type SecretCapabilities} from './env-capabilities'
 import {sharedVmContainmentBackend, vmContainmentInstalled} from './vm-containment'
@@ -287,7 +287,8 @@ export function authorizeActionCwd(action: Action, playbookDir: string, authoriz
 
 function authorizeGitCwd(cwd: string): string {
   const real = fs.realpathSync(cwd)
-  const git = spawnSync('git', ['-C', real, 'rev-parse', '--show-toplevel'], {encoding: 'utf8'})
+  // CYAU-323 — the folder an earlier session wrote: its top level through the host's guard.
+  const git = runGuardedGit(['rev-parse', '--show-toplevel'], real)
   if (git.status !== 0 || git.stdout.trim() === '') throw new Error('cwd non e un repository/worktree Git')
   const topLevel = fs.realpathSync(git.stdout.trim())
   if (topLevel !== real) throw new Error('cwd deve coincidere con la root del repository/worktree autorizzato')

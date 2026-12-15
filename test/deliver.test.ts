@@ -597,7 +597,9 @@ describe('defaultDeliveryProbe — real argv (non-interactive git/gh/cyi, never 
   it('push: git push --set-upstream <remote> <branch>, without --force', () => {
     const r = recordingRunner()
     defaultDeliveryProbe(opts(r.run)).push({cwd: '/wt', branch: 'ticket/CYAU-24', remote: 'origin'})
-    expect(r.invocations[0]).toEqual({cmd: 'git', args: ['-C', '/wt', 'push', '--set-upstream', 'origin', 'ticket/CYAU-24'], cwd: undefined})
+    expect(r.invocations[0]).toEqual({
+      cmd: 'git', args: ['-C', '/wt', 'push', '--receive-pack=git-receive-pack', '--set-upstream', 'origin', 'ticket/CYAU-24'], cwd: undefined,
+    })
     expect(r.invocations[0].args.some((a) => a.startsWith('--force'))).toBe(false)
   })
 
@@ -729,13 +731,22 @@ describe('defaultDeliveryProbe — real argv (non-interactive git/gh/cyi, never 
 })
 
 describe('defaultDeliveryProbe — real runner (spawnSync)', () => {
+  /** A plain checkout outside the managed folders: its own gitdir, which the guard vouches for without running git. */
+  const checkoutFolder = (): string => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'automator-deliver-push-')))
+    fs.mkdirSync(path.join(dir, '.git'))
+    return dir
+  }
+
   it('passes the network deadline and SIGTERM to every remote spawn, keeping the local default', () => {
     const spawn = vi.mocked(spawnSync).mockImplementation((_cmd, args) => ({
       status: 0, signal: null, pid: 1, output: [], stderr: '',
       stdout: args?.includes('create') ? 'https://github.com/acme/widget/pull/7' : args?.includes('comments') ? '{"data":[]}' : '',
     }))
+    // The push goes through the host's guard (CYAU-323): it needs a folder it can vouch for, and no `gh` lookup here.
+    const cwd = checkoutFolder()
     try {
-      expect(runDelivery(runInput(), defaultDeliveryProbe({project: 'CYAU'})).linked).toBe(true)
+      expect(runDelivery(runInput({cwd}), defaultDeliveryProbe({project: 'CYAU', credentialHelper: () => null})).linked).toBe(true)
       expect(spawn).toHaveBeenCalledTimes(5)
       for (const call of spawn.mock.calls) {
         expect(call[2]).toMatchObject({timeout: 120_000, killSignal: 'SIGTERM'})
@@ -744,6 +755,7 @@ describe('defaultDeliveryProbe — real runner (spawnSync)', () => {
       expect(spawn.mock.calls.at(-1)?.[2]).toMatchObject({timeout: 15_000, killSignal: 'SIGTERM'})
     } finally {
       spawn.mockRestore()
+      fs.rmSync(cwd, {recursive: true, force: true})
     }
   })
 
@@ -752,8 +764,9 @@ describe('defaultDeliveryProbe — real runner (spawnSync)', () => {
       status: null, signal: 'SIGTERM', pid: 1, output: [], stdout: '', stderr: '',
       error: Object.assign(new Error('spawnSync git ETIMEDOUT'), {code: 'ETIMEDOUT'}),
     })
+    const cwd = checkoutFolder()
     try {
-      expect(() => runDelivery(runInput(), defaultDeliveryProbe({project: 'CYAU'}))).toThrow(RetryableDeliveryError)
+      expect(() => runDelivery(runInput({cwd}), defaultDeliveryProbe({project: 'CYAU', credentialHelper: () => null}))).toThrow(RetryableDeliveryError)
       expect(spawn).toHaveBeenCalledTimes(1)
       expect(spawn.mock.calls[0][2]).toMatchObject({timeout: 120_000, killSignal: 'SIGTERM'})
       expect(defaultRunner('git', ['status'], undefined, 500)).toEqual({
@@ -762,6 +775,7 @@ describe('defaultDeliveryProbe — real runner (spawnSync)', () => {
       expect(spawn.mock.calls[1][2]).toMatchObject({timeout: 500, killSignal: 'SIGTERM'})
     } finally {
       spawn.mockRestore()
+      fs.rmSync(cwd, {recursive: true, force: true})
     }
   })
 

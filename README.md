@@ -260,8 +260,11 @@ Per un worker che deve iniziare uno specifico ticket, dichiara il target esplici
 (`claude` o `codex`, non `shell`). Prima di avviare il runtime, daemon e tick recuperano il dettaglio completo,
 applicano Guidance/chiarimenti/limiti per lo specifico repository, acquisiscono il lease
 distribuito del ticket prima di prenotare il budget, quindi lo rinnovano durante la run e lo rilasciano alla fine.
-Dettaglio, label e Guidance entrano nel prompt. Un host non registrato o un lease non attestabile bloccano il
-ticket in modalità fail-closed:
+Dettaglio, label e Guidance entrano nel prompt. Il testo del ticket e dei commenti entra come materiale non
+fidato, chiuso in un blocco delimitato che il contenuto non può chiudere: prima perde i caratteri invisibili
+(larghezza zero, controlli di direzione, caratteri di controllo; a capo e tabulazioni restano), poi, oltre 12000
+caratteri in tutto, viene tagliato alla fine e un avviso fuori dal blocco dice quanti caratteri mancano. Un host
+non registrato o un lease non attestabile bloccano il ticket in modalità fail-closed:
 
 ```yaml
 actions:
@@ -367,6 +370,43 @@ separato, interrotto alla scadenza). L'avviso non blocca la macchina.
 Ogni comando supporta `--json`.
 
 ## Sicurezza
+
+### Controlli Git dopo una sessione
+
+Checkpoint, recupero e preparazione passano da `runGuardedGit`: ambiente ripulito,
+configurazioni di sistema e utente escluse, hook e fsmonitor disabilitati e timeout
+su ogni invocazione. La revisione condivide le costanti di protezione e di ambiente.
+Le operazioni remote conservano i trasporti https, ssh e file e l'helper di credenziali
+scelto dalla macchina; non riabilitano l'intera configurazione globale. Un helper
+personalizzato presente solo nella configurazione globale non viene quindi usato.
+
+Per le cartelle gestite, le directory amministrative si cercano nei repository della
+macchina anziché seguire il `.git` del ticket. Una cartella o un antenato sostituito
+con un link simbolico, un admin dir simbolico o i collegamenti amministrativi `gitdir`
+e `commondir` simbolici fanno rifiutare il controllo. Il risultato del checkpoint o
+del recupero resta sconosciuto, mai «pulito» o «pubblicato». Un `commondir` regolare
+manipolato viene ripristinato dalla struttura gestita con sostituzione atomica e file
+temporaneo esclusivo. La risoluzione viene rifatta anche con nuove istanze delle sonde.
+
+I test `ticket-repo-guard` e `ticket-repo-guard-callers` usano repository sacrificabili
+e programmi che scrivono soltanto marcatori; coprono configurazioni manipolate,
+sostituzioni simboliche, checkpoint, recupero e operazioni ordinarie. Non dimostrano
+che una sessione reale riesca a compiere quelle modifiche. Per questa prova servono
+una macchina dedicata, entrambe le CLI autenticate, gli stessi profili di scrittura
+del servizio, bubblewrap e contenimento systemd funzionanti. Registrare per ogni
+motore versione, profilo, percorso tentato, esito della modifica e marcatore osservato;
+provare separatamente comandi shell e strumenti di modifica diretta dei file.
+
+Nel giro di correzione del 3 dicembre 2026 la prova completa con Claude e Codex non
+è stata eseguita: la sessione gestita non dispone della macchina di test e vieta
+l'accesso ai socket di systemd e D-Bus. La suite Vitest e il controllo dei tipi
+non sono partiti perché le dipendenze locali mancano e npm non è raggiungibile nel
+gate senza rete. Sono passati il controllo sintattico dei quattro file TypeScript
+modificati e una prova autonoma con Node 24.11.0 sul codice sorgente: operazioni
+ordinarie, configurazione ostile con controllo positivo del marcatore e sei tipi di
+sostituzione simbolica, senza programmi avviati dai controlli protetti. Questa prova
+non sostituisce la suite o le sessioni dei motori. Nessuno dei limiti vale come rifiuto verificato della modifica
+da parte di un motore; il sospetto resta aperto fino alle prove richieste dal piano.
 
 ### Preparazione del progetto prima dell'agente
 
@@ -654,6 +694,16 @@ insufficiente interrompe la preparazione con un errore, senza avviare l'agente.
 - Il PATH del servizio è esplicito (shim mise) — vedi `CLAUDE.md` per i gotcha operativi.
 
 ## Sviluppo
+
+Il riallineamento del ramo ticket protegge anche i file nuovi ignorati da Git: prima di avanzare, ricombinare
+o recuperare la copia remota confronta i loro nomi con i percorsi remoti e quelli intermedi della storia locale.
+Una collisione, anche fra file e cartelle, o una lettura fallita ferma il tentativo indicando il motivo.
+I file estranei restano al loro posto e consentono di proseguire. Le cartelle non tracciate vengono elencate
+senza espandere tutte le dipendenze installate; si ispezionano soltanto quelle che contengono percorsi coinvolti.
+Condividere una cartella non basta a bloccare il lavoro se i file hanno nomi diversi.
+In caso di conflitto, i commit locali vengono
+conservati in un riferimento di backup prima del reset alla copia remota, soltanto dopo un abort riuscito e
+una nuova verifica. Se l'abort fallisce, non viene eseguito il reset e lo stato parziale richiede ispezione.
 
 La consegna concede **120 secondi per singola operazione di rete**: push, ricerca e apertura della PR,
 lettura e aggiunta del collegamento sul ticket. Il runner mantiene 15 secondi come default per comandi

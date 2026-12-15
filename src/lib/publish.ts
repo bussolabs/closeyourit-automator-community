@@ -7,6 +7,7 @@ import {z} from 'zod'
 import {isSafeSegment} from './workspace'
 import {agentHostTokenRegex, closeYourItTokenRegex, CREDENTIAL_SECRET_PATTERNS, type SecretPattern} from './secret-redaction'
 import {remoteCommandError} from './delivery-errors'
+import {runGuardedGit} from './ticket-repo-guard'
 import {AutomatorError, ErrorCodes} from '../errors/error-codes'
 
 // Publication of the versioned documentation in the CloseYourIt Knowledge (CYAU-27). It is the WRITE counterpart
@@ -424,11 +425,12 @@ function parseTreeBlob(raw: string, expectedFile: string): string | null {
   return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid) ? oid : null
 }
 
-function treeBlobOid(run: CommandRunner, cwd: string, commit: string | null | undefined, file: string): string | null {
+/** `git <args>` on the working copy `cwd`. */
+type RepoGit = (cwd: string, args: string[]) => CommandOutcome
+
+function treeBlobOid(git: RepoGit, cwd: string, commit: string | null | undefined, file: string): string | null {
   if (!commit || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) return null
-  const tree = run('git', [
-    '-C', cwd, '--literal-pathspecs', 'ls-tree', '-rz', '--full-tree', commit, '--', file,
-  ])
+  const tree = git(cwd, ['--literal-pathspecs', 'ls-tree', '-rz', '--full-tree', commit, '--', file])
   return tree.status === 0 ? parseTreeBlob(tree.stdout, file) : null
 }
 
@@ -437,21 +439,25 @@ function treeBlobOid(run: CommandRunner, cwd: string, commit: string | null | un
  * in the already observed HEAD commit and `cat-file` reads the immutable blob. Static symlinks and races on any
  * pathname component therefore cannot divert the read to external or sensitive files.
  */
-export function defaultPublishRepo(run: CommandRunner = defaultRunner): PublishRepo {
+export function defaultPublishRepo(run?: CommandRunner): PublishRepo {
+  // CYAU-323 — the ticket folder a session wrote: read through the host's guard. An injected runner (tests) gets `-C`.
+  const git: RepoGit = run
+    ? (cwd, args) => run('git', ['-C', cwd, ...args])
+    : (cwd, args) => runGuardedGit(args, cwd, {timeoutMs: 15_000})
   return {
     read({cwd, file, commit}) {
-      const oid = treeBlobOid(run, cwd, commit, file)
+      const oid = treeBlobOid(git, cwd, commit, file)
       if (!oid) return null
-      const blob = run('git', ['-C', cwd, 'cat-file', 'blob', oid])
+      const blob = git(cwd, ['cat-file', 'blob', oid])
       return blob.status === 0 ? blob.stdout : null
     },
     isTracked({cwd, file, commit}) {
       const selected = commit ?? this.headCommit(cwd)
-      return treeBlobOid(run, cwd, selected, file) !== null
+      return treeBlobOid(git, cwd, selected, file) !== null
     },
     headCommit(cwd, revision) {
       const requested = revision ?? 'HEAD'
-      const outcome = run('git', ['-C', cwd, 'rev-parse', '--verify', '--end-of-options', `${requested}^{commit}`])
+      const outcome = git(cwd, ['rev-parse', '--verify', '--end-of-options', `${requested}^{commit}`])
       if (outcome.status !== 0) return null
       const sha = outcome.stdout.trim()
       return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) ? sha : null

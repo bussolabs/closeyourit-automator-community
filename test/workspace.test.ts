@@ -741,7 +741,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
   }
 
   beforeEach(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-workspace-'))
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'automator-workspace-')))
     reposBase = path.join(root, 'repositories')
     worktreesBase = path.join(root, 'worktrees')
     // Local "origin" with a commit on the main branch: offline clone source.
@@ -753,7 +753,9 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
     git(['-C', origin, '-c', 'user.email=t@e.st', '-c', 'user.name=Test', 'commit', '-qm', 'init'])
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    // Let Vitest receive task updates between synchronous Git integration tests.
+    await new Promise<void>(resolve => setImmediate(resolve))
     fs.rmSync(root, {recursive: true, force: true})
   })
 
@@ -977,6 +979,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
     }
 
     function commit(dir: string, file: string, content: string, message: string): void {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), {recursive: true})
       fs.writeFileSync(path.join(dir, file), content)
       git(['-C', dir, 'add', '.'])
       git(['-C', dir, '-c', 'user.email=t@e.st', '-c', 'user.name=Test', 'commit', '-qm', message])
@@ -1140,6 +1143,279 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       expect(fs.readFileSync(path.join(first.worktreePath, 'work.txt'), 'utf8')).toBe('modifica non salvata\n')
     })
 
+    // CYAU-320 — the replay refuses to overwrite the file, and the fallback to GitHub's copy used to replace it.
+    it('diverged sides with a file never saved that GitHub also brings stop, naming it and touching nothing', () => {
+      const first = firstAttempt()
+      commit(first.worktreePath, 'local.txt', 'non pubblicato\n', 'local only')
+      const localHead = sha(first.worktreePath)
+      publishFromElsewhere('review-fix.txt', 'dalla revisione\n')
+      fs.writeFileSync(path.join(first.worktreePath, 'review-fix.txt'), 'mai salvato\n')
+
+      expect(() => prepare('CYAU-11')).toThrowError(expect.objectContaining({
+        code: ErrorCodes.Workspace.diverged,
+        message: expect.stringContaining('review-fix.txt'),
+      }))
+      expect(sha(first.worktreePath)).toBe(localHead)
+      expect(rebaseInProgress(first.worktreePath)).toBe(false)
+      expect(backups(first.repoPath)).toEqual([])
+      expect(fs.readFileSync(path.join(first.worktreePath, 'review-fix.txt'), 'utf8')).toBe('mai salvato\n')
+    })
+
+    it('a file kept out of git on purpose is protected the same way', () => {
+      const first = firstAttempt()
+      fs.appendFileSync(path.join(first.repoPath, '.git', 'info', 'exclude'), 'secret.env\n')
+      commit(first.worktreePath, 'local.txt', 'non pubblicato\n', 'local only')
+      const localHead = sha(first.worktreePath)
+      publishFromElsewhere('secret.env', 'dalla revisione\n')
+      fs.writeFileSync(path.join(first.worktreePath, 'secret.env'), 'TOKEN=locale\n')
+
+      expect(() => prepare('CYAU-11')).toThrowError(expect.objectContaining({message: expect.stringContaining('secret.env')}))
+      expect(sha(first.worktreePath)).toBe(localHead)
+      expect(fs.readFileSync(path.join(first.worktreePath, 'secret.env'), 'utf8')).toBe('TOKEN=locale\n')
+    })
+
+    it('a file never saved where GitHub needs a folder stops too, naming it and touching nothing', () => {
+      const first = firstAttempt()
+      commit(first.worktreePath, 'local.txt', 'non pubblicato\n', 'local only')
+      const localHead = sha(first.worktreePath)
+      publishFromElsewhere('assets/config.json', '{}\n')
+      fs.writeFileSync(path.join(first.worktreePath, 'assets'), 'mai salvato\n')
+
+      expect(() => prepare('CYAU-11')).toThrowError(expect.objectContaining({
+        code: ErrorCodes.Workspace.diverged,
+        message: expect.stringContaining('assets'),
+      }))
+      expect(sha(first.worktreePath)).toBe(localHead)
+      expect(backups(first.repoPath)).toEqual([])
+      expect(fs.readFileSync(path.join(first.worktreePath, 'assets'), 'utf8')).toBe('mai salvato\n')
+    })
+
+    it('a saved file GitHub turns into a folder does not stop the replay', () => {
+      const first = firstAttempt()
+      commit(first.worktreePath, 'local.txt', 'non pubblicato\n', 'local only')
+      const other = fs.mkdtempSync(path.join(root, 'other-'))
+      git(['clone', '-q', '--branch', BRANCH, '--', origin, other])
+      git(['-C', other, 'rm', '-q', 'work.txt'])
+      commit(other, 'work.txt/notes.md', 'ora una cartella\n', 'remote folder')
+      git(['-C', other, 'push', '-q', 'origin', BRANCH])
+      const remoteHead = sha(other)
+
+      const second = prepare('CYAU-11')
+
+      expect(sha(second.worktreePath, 'HEAD~1')).toBe(remoteHead)
+      expect(fs.readFileSync(path.join(second.worktreePath, 'work.txt', 'notes.md'), 'utf8')).toBe('ora una cartella\n')
+    })
+
+    it('a file never saved that GitHub does not have does not stop the replay and stays in place', () => {
+      const first = firstAttempt()
+      commit(first.worktreePath, 'local.txt', 'non pubblicato\n', 'local only')
+      const remoteHead = publishFromElsewhere('review-fix.txt', 'dalla revisione\n')
+      fs.writeFileSync(path.join(first.worktreePath, 'appunti.txt'), 'mai salvato\n')
+
+      const second = prepare('CYAU-11')
+
+      expect(sha(second.worktreePath, 'HEAD~1')).toBe(remoteHead)
+      expect(fs.readFileSync(path.join(second.worktreePath, 'review-fix.txt'), 'utf8')).toBe('dalla revisione\n')
+      expect(fs.readFileSync(path.join(second.worktreePath, 'appunti.txt'), 'utf8')).toBe('mai salvato\n')
+    })
+
+    it('a working tree whose state cannot be read is not taken for a clean one', () => {
+      const first = firstAttempt()
+      commit(first.worktreePath, 'local.txt', 'non pubblicato\n', 'local only')
+      const localHead = sha(first.worktreePath)
+      publishFromElsewhere('review-fix.txt', 'dalla revisione\n')
+      git(['-C', first.repoPath, 'fetch', '-q', 'origin'])
+      // Real git everywhere, except the status read, which fails with an empty answer.
+      const spawn: GitSpawnSync = (file, args, options) =>
+        args.includes('status')
+          ? {status: 128, stdout: '', stderr: 'fatal: index file corrupt'}
+          : spawnSync(file, args, options)
+
+      expect(() => defaultWorkspaceGit(spawn).alignTicketBranch(first.worktreePath, BRANCH)).toThrowError(expect.objectContaining({
+        code: ErrorCodes.Workspace.diverged,
+        message: expect.stringContaining('cannot read working tree status'),
+      }))
+      expect(sha(first.worktreePath)).toBe(localHead)
+      expect(backups(first.repoPath)).toEqual([])
+    })
+
+    it.each(['fast-forward', 'rebase', 'merge'])('protects ignored and nested unusual names during %s', mode => {
+      const first = firstAttempt()
+      if (mode === 'rebase') commit(first.worktreePath, 'local.txt', 'local', 'local')
+      if (mode === 'merge') localMergeWithOwnChanges(first.worktreePath)
+      const localHead = sha(first.worktreePath)
+      const name = 'folder/odd\n\t" name.txt'
+      publishFromElsewhere('folder', 'remote file')
+      fs.appendFileSync(path.join(first.repoPath, '.git', 'info', 'exclude'), 'folder/\n')
+      fs.mkdirSync(path.join(first.worktreePath, 'folder'))
+      fs.writeFileSync(path.join(first.worktreePath, name), 'unsaved')
+      expect(() => prepare('CYAU-11')).toThrow('unsaved file could be replaced')
+      expect(sha(first.worktreePath)).toBe(localHead)
+      expect(currentBranch(first.worktreePath)).toBe(BRANCH)
+      expect(fs.readFileSync(path.join(first.worktreePath, name), 'utf8')).toBe('unsaved')
+    })
+
+    it('aligns with an ignored dependency inventory larger than the default subprocess buffer', () => {
+      const first = firstAttempt()
+      const remoteHead = publishFromElsewhere('remote.txt', 'remote')
+      const dependencies = path.join(first.worktreePath, 'node_modules')
+      fs.mkdirSync(dependencies)
+      const names = Array.from({length: 5000}, (_, index) => `${index}-${'x'.repeat(220)}.js`)
+      for (const name of names) fs.writeFileSync(path.join(dependencies, name), 'installed')
+      expect(names.reduce((size, name) => size + 'node_modules/'.length + name.length + 1, 0)).toBeGreaterThan(1024 * 1024)
+
+      prepare('CYAU-11')
+
+      expect(sha(first.worktreePath)).toBe(remoteHead)
+      expect(currentBranch(first.worktreePath)).toBe(BRANCH)
+      expect(fs.readdirSync(dependencies)).toHaveLength(names.length)
+      for (const name of names) expect(fs.readFileSync(path.join(dependencies, name), 'utf8')).toBe('installed')
+    })
+
+    it.each(['fast-forward', 'rebase', 'merge'])('allows unrelated ignored siblings in a shared directory during %s', mode => {
+      const first = firstAttempt()
+      if (mode === 'rebase') commit(first.worktreePath, 'local.txt', 'local', 'local')
+      if (mode === 'merge') localMergeWithOwnChanges(first.worktreePath)
+      publishFromElsewhere('shared/nested/remote.txt', 'remote')
+      fs.appendFileSync(path.join(first.repoPath, '.git', 'info', 'exclude'), 'shared/\n')
+      const note = path.join(first.worktreePath, 'shared/nested/local.txt')
+      fs.mkdirSync(path.dirname(note), {recursive: true})
+      fs.writeFileSync(note, 'unsaved')
+      prepare('CYAU-11')
+      expect(fs.readFileSync(note, 'utf8')).toBe('unsaved')
+      expect(fs.readFileSync(path.join(first.worktreePath, 'shared/nested/remote.txt'), 'utf8')).toBe('remote')
+      expect(currentBranch(first.worktreePath)).toBe(BRANCH)
+    })
+
+    it.each(['shared/nested/odd\n\t".txt', 'shared/nested'])('protects a collision inside a collapsed ignored directory at %s', localName => {
+      const first = firstAttempt()
+      publishFromElsewhere('shared/nested/odd\n\t".txt', 'remote')
+      fs.appendFileSync(path.join(first.repoPath, '.git', 'info', 'exclude'), 'shared/\n')
+      const file = path.join(first.worktreePath, localName)
+      fs.mkdirSync(path.dirname(file), {recursive: true})
+      fs.writeFileSync(file, 'unsaved')
+      const localHead = sha(first.worktreePath)
+      expect(() => prepare('CYAU-11')).toThrow('The local copy remains unchanged.')
+      expect(sha(first.worktreePath)).toBe(localHead)
+      expect(fs.readFileSync(file, 'utf8')).toBe('unsaved')
+    })
+
+    it('stops before mutation when a collapsed untracked directory cannot be read', () => {
+      const first = firstAttempt()
+      publishFromElsewhere('shared/remote.txt', 'remote')
+      fs.mkdirSync(path.join(first.worktreePath, 'shared'))
+      fs.writeFileSync(path.join(first.worktreePath, 'shared/local.txt'), 'unsaved')
+      git(['-C', first.repoPath, 'fetch', '-q', 'origin'])
+      const localHead = sha(first.worktreePath)
+      const mutations: string[] = []
+      const spawn: GitSpawnSync = (file, args, options) => {
+        const [subcommand] = gitCommand(args)
+        if (['merge', 'rebase', 'reset', 'update-ref'].includes(subcommand)) mutations.push(subcommand)
+        const result = spawnSync(file, args, options)
+        // Simulate a directory disappearing between inventory and inspection.
+        if (subcommand === 'ls-files') fs.renameSync(path.join(first.worktreePath, 'shared'), path.join(first.worktreePath, 'saved'))
+        return result
+      }
+      expect(() => defaultWorkspaceGit(spawn).alignTicketBranch(first.worktreePath, BRANCH)).toThrow('cannot read untracked directory')
+      expect(mutations).toEqual([])
+      expect(sha(first.worktreePath)).toBe(localHead)
+      expect(fs.readFileSync(path.join(first.worktreePath, 'saved/local.txt'), 'utf8')).toBe('unsaved')
+    })
+
+    it('protects an ignored file created and removed by intermediate local commits', () => {
+      const first = firstAttempt()
+      commit(first.worktreePath, 'temporary.txt', 'committed', 'create temporary')
+      git(['-C', first.worktreePath, 'rm', 'temporary.txt'])
+      git(['-C', first.worktreePath, 'commit', '-qm', 'remove temporary'])
+      const localHead = sha(first.worktreePath)
+      publishFromElsewhere('remote.txt', 'remote')
+      fs.appendFileSync(path.join(first.repoPath, '.git', 'info', 'exclude'), 'temporary.txt\n')
+      fs.writeFileSync(path.join(first.worktreePath, 'temporary.txt'), 'unsaved')
+      expect(() => prepare('CYAU-11')).toThrow('temporary.txt')
+      expect(sha(first.worktreePath)).toBe(localHead)
+      expect(currentBranch(first.worktreePath)).toBe(BRANCH)
+      expect(rebaseInProgress(first.worktreePath)).toBe(false)
+      expect(fs.readFileSync(path.join(first.worktreePath, 'temporary.txt'), 'utf8')).toBe('unsaved')
+    })
+
+    function gitCommand(args: readonly string[]): readonly string[] {
+      let i = args[0] === '--no-pager' ? 1 : 0
+      while (args[i] === '-c') i += 2
+      return args.slice(i)
+    }
+
+    it.each(['status', 'ls-files', 'ls-tree', 'rev-list', 'diff-tree'])('stops before mutation when %s cannot be read', command => {
+      const first = firstAttempt()
+      commit(first.worktreePath, 'local.txt', 'local', 'local')
+      publishFromElsewhere('remote.txt', 'remote')
+      git(['-C', first.repoPath, 'fetch', '-q', 'origin'])
+      const localHead = sha(first.worktreePath)
+      const mutations: string[] = []
+      const spawn: GitSpawnSync = (file, args, options) => {
+        const [subcommand] = gitCommand(args)
+        if (['merge', 'rebase', 'reset', 'update-ref'].includes(subcommand)) mutations.push(subcommand)
+        return subcommand === command ? {status: 128, stdout: '', stderr: 'read failed'} : spawnSync(file, args, options)
+      }
+      expect(() => defaultWorkspaceGit(spawn).alignTicketBranch(first.worktreePath, BRANCH)).toThrow('cannot read')
+      expect(mutations).toEqual([])
+      expect(sha(first.worktreePath)).toBe(localHead)
+    })
+
+    it.each(['merge', 'rebase'])('does not reset after a failed %s abort', operation => {
+      const first = firstAttempt()
+      commit(first.worktreePath, 'work.txt', 'local conflict', 'local')
+      if (operation === 'merge') localMergeWithOwnChanges(first.worktreePath)
+      publishFromElsewhere('work.txt', 'remote conflict')
+      git(['-C', first.repoPath, 'fetch', '-q', 'origin'])
+      const resets: string[] = []
+      const spawn: GitSpawnSync = (file, args, options) => {
+        const [subcommand, action] = gitCommand(args)
+        if (subcommand === 'reset' || subcommand === 'update-ref') resets.push(subcommand)
+        return subcommand === operation && action === '--abort'
+          ? {status: 128, stdout: '', stderr: 'abort failed'} : spawnSync(file, args, options)
+      }
+      expect(() => defaultWorkspaceGit(spawn).alignTicketBranch(first.worktreePath, BRANCH)).toThrow(
+        /abort failed; recovery stopped.*Inspect the local copy before retrying\./,
+      )
+      expect(resets).toEqual([])
+      expect(backups(first.repoPath)).toEqual([])
+    })
+
+    it.each(['merge', 'rebase'])('rechecks new files after %s abort before recovery', operation => {
+      const first = firstAttempt()
+      commit(first.worktreePath, 'work.txt', 'local conflict', 'local')
+      if (operation === 'merge') localMergeWithOwnChanges(first.worktreePath)
+      publishFromElsewhere('work.txt', 'remote conflict')
+      publishFromElsewhere('arriving.txt', 'remote')
+      git(['-C', first.repoPath, 'fetch', '-q', 'origin'])
+      const localHead = sha(first.worktreePath)
+      const spawn: GitSpawnSync = (file, args, options) => {
+        const [subcommand, action] = gitCommand(args)
+        const result = spawnSync(file, args, options)
+        if (subcommand === operation && action === '--abort' && result.status === 0) {
+          fs.writeFileSync(path.join(first.worktreePath, 'arriving.txt'), 'unsaved after abort')
+        }
+        return result
+      }
+      expect(() => defaultWorkspaceGit(spawn).alignTicketBranch(first.worktreePath, BRANCH)).toThrow('arriving.txt')
+      expect(sha(first.worktreePath)).toBe(localHead)
+      expect(backups(first.repoPath)).toEqual([])
+      expect(fs.readFileSync(path.join(first.worktreePath, 'arriving.txt'), 'utf8')).toBe('unsaved after abort')
+    })
+
+    it.each(['merge', 'rebase'])('keeps unrelated ignored files through %s conflict recovery', operation => {
+      const first = firstAttempt()
+      commit(first.worktreePath, 'work.txt', 'local conflict', 'local')
+      if (operation === 'merge') localMergeWithOwnChanges(first.worktreePath)
+      const remoteHead = publishFromElsewhere('work.txt', 'remote conflict')
+      fs.appendFileSync(path.join(first.repoPath, '.git', 'info', 'exclude'), 'notes.txt\n')
+      fs.writeFileSync(path.join(first.worktreePath, 'notes.txt'), 'unsaved')
+      prepare('CYAU-11')
+      expect(sha(first.worktreePath)).toBe(remoteHead)
+      expect(currentBranch(first.worktreePath)).toBe(BRANCH)
+      expect(fs.readFileSync(path.join(first.worktreePath, 'notes.txt'), 'utf8')).toBe('unsaved')
+    })
+
     it('a fast-forward that would overwrite uncommitted changes stops without touching them', () => {
       const first = firstAttempt()
       const localHead = sha(first.worktreePath)
@@ -1259,10 +1535,12 @@ describe('defaultWorkspaceGit(): network commands with a time cap', () => {
     vi.fn(() => ({status: 0, stdout, stderr: ''})) as unknown as GitSpawnSync
 
   const callsOf = (spawn: GitSpawnSync) =>
-    (spawn as unknown as {mock: {calls: [string, string[], {timeout?: number; env?: NodeJS.ProcessEnv}][]}}).mock.calls
+    (spawn as unknown as {mock: {calls: [string, string[], {timeout?: number; env?: NodeJS.ProcessEnv; cwd?: string}][]}}).mock.calls
 
   beforeEach(() => {
-    base = fs.mkdtempSync(path.join(os.tmpdir(), 'cyau-net-'))
+    base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cyau-net-')))
+    // A checkout outside the managed folders is its own gitdir: the guard (CYAU-323) needs one to run git there.
+    fs.mkdirSync(path.join(base, '.git'))
   })
 
   afterEach(() => {
@@ -1286,14 +1564,14 @@ describe('defaultWorkspaceGit(): network commands with a time cap', () => {
   })
 
   it('defaultRemoteBranch also caps the repair round towards the remote', () => {
-    // The first read fails → `remote set-head --auto` queries the remote: that is the network call.
+    // The first read fails → `ls-remote --symref origin HEAD` queries the remote: that is the network call.
     const spawn = vi.fn((_file: string, args: string[]) =>
-      args.includes('set-head') || args.includes('symbolic-ref')
-        ? {status: args.includes('symbolic-ref') ? 1 : 0, stdout: '', stderr: ''}
+      args.includes('symbolic-ref')
+        ? {status: 1, stdout: '', stderr: ''}
         : {status: 0, stdout: '', stderr: ''},
     ) as unknown as GitSpawnSync
     defaultWorkspaceGit(spawn).defaultRemoteBranch(base)
-    expect(callsOf(spawn).length).toBeGreaterThanOrEqual(2)
+    expect(callsOf(spawn).some(([, args]) => args.includes('ls-remote') && args.includes('--symref'))).toBe(true)
     for (const [, , options] of callsOf(spawn)) {
       expect(options.timeout).toBeGreaterThan(0)
       expect(options.env?.GIT_TERMINAL_PROMPT).toBe('0')
@@ -1305,9 +1583,32 @@ describe('defaultWorkspaceGit(): network commands with a time cap', () => {
     const spawn = fakeSpawn(`${'1'.repeat(40)}\trefs/heads/main\n`)
     expect(defaultWorkspaceGit(spawn, 4_242).remoteCommit(base, 'origin/main')).toBe('1'.repeat(40))
     const [, args, options] = callsOf(spawn)[0]
-    expect(args).toEqual(['-C', base, 'ls-remote', 'origin', 'refs/heads/main'])
+    expect(args.slice(-4)).toEqual(['ls-remote', '--upload-pack=git-upload-pack', 'origin', 'refs/heads/main'])
+    expect(args).toContain('protocol.ext.allow=never')
+    expect(options.cwd).toBe(base)
+    expect(options.env?.GIT_DIR).toBe(path.join(base, '.git'))
     expect(options.timeout).toBe(4_242)
     expect(options.env?.GIT_TERMINAL_PROMPT).toBe('0')
+  })
+
+  // CYAU-323 — the credential helper of a network command is the host's, never the one in the repository config.
+  it('network commands carry only the host credential helper, local ones none', () => {
+    const spawn = fakeSpawn()
+    const git = defaultWorkspaceGit(spawn, 4_242, () => '!/opt/gh/bin/gh auth git-credential')
+    const helpersOf = (args: string[]) => args.filter((arg) => arg.startsWith('credential.helper='))
+
+    git.fetchOrigin(base)
+    const [, fetchArgs] = callsOf(spawn)[0]
+    expect(helpersOf(fetchArgs)).toEqual(['credential.helper=', 'credential.helper=!/opt/gh/bin/gh auth git-credential'])
+    expect(fetchArgs).toContain('--upload-pack=git-upload-pack')
+
+    // A local command, after the helper was resolved for the fetch: only the reset, never the host's helper.
+    const before = callsOf(spawn).length
+    git.hasBranch(base, 'main')
+    const local = callsOf(spawn).slice(before).filter(([, args]) => args.includes('rev-parse'))
+    expect(local).toHaveLength(1)
+    expect(helpersOf(local[0][1])).toEqual(['credential.helper='])
+    expect(local[0][1].some((arg) => arg.includes('gh auth git-credential'))).toBe(false)
   })
 
   it('remoteCommit confirms nothing when the question times out', () => {

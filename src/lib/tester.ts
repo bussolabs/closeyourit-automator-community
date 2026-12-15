@@ -7,6 +7,7 @@ import type {PlanDone} from './client'
 import {evaluateDataCommand} from './command-policy'
 import {BWRAP, buildEnvironment, composeBuildArgs, defaultEmulatorIo, reopensHidden, type EmulatorIo} from './emulator-test'
 import {redactSecrets} from './secret-redaction'
+import {resolveGitLayout, runGuardedGit} from './ticket-repo-guard'
 
 // CYAU-329 — the Tester, moment "delivery". After the remote CI and before the cross-review, the machine runs the done
 // criteria the approved plan says are proven by a test or a command.
@@ -352,9 +353,13 @@ export async function runTester(input: TesterInput, io: TesterIo = defaultTester
   return {status, summary, block: {moment: 'delivery', status, engine: input.engine, commit, summary, results}}
 }
 
+/**
+ * CYAU-323 — through the host's guard: the Tester reads, diffs and restores the ticket folder right after a session
+ * wrote it, so git gets its directories from the host and starts none of the programs the folder's config names.
+ */
 function git(cwd: string, args: string[]): {status: number | null; stdout: string} {
-  const ran = spawnSync('git', ['-C', cwd, ...args], {encoding: 'utf8', timeout: 60_000})
-  return {status: ran.status, stdout: ran.stdout ?? ''}
+  const ran = runGuardedGit(args, cwd, {timeoutMs: 60_000})
+  return {status: ran.status, stdout: ran.stdout}
 }
 
 /**
@@ -493,13 +498,13 @@ export function defaultTesterIo(emulatorIo: EmulatorIo = defaultEmulatorIo(), to
         '## Files changed against the base (git diff --name-status)',
         cut(git(cwd, ['diff', '--name-status', `${base}...HEAD`]).stdout.trim(), CONTEXT_LIST_MAX),
         '## Delivered diff',
-        cut(git(cwd, ['diff', `${base}...HEAD`]).stdout.trim(), CONTEXT_DIFF_MAX),
+        cut(git(cwd, ['diff', '--no-ext-diff', '--no-textconv', `${base}...HEAD`]).stdout.trim(), CONTEXT_DIFF_MAX),
         '## Tracked paths (git ls-files)',
         cut(git(cwd, ['ls-files']).stdout.trim(), CONTEXT_LIST_MAX),
         // The session cannot open files, and «the whole suite passes» needs the command the project documents.
         // Read from the delivered commit, not from the folder: what a run left behind is not the project's word.
         ...INSTRUCTION_FILES.flatMap((file) => {
-          const shown = git(cwd, ['show', `HEAD:${file}`])
+          const shown = git(cwd, ['show', '--no-textconv', `HEAD:${file}`])
           return shown.status === 0 && shown.stdout.trim() !== ''
             ? [`## Project instructions (${file})`, cut(shown.stdout.trim(), CONTEXT_INSTRUCTIONS_MAX)]
             : []
@@ -522,8 +527,9 @@ export function defaultTesterIo(emulatorIo: EmulatorIo = defaultEmulatorIo(), to
       try {
         // A ticket worktree keeps its git data in the managed checkout, which the cage hides: without it every
         // proof that asks git what changed dies with "not a git repository" and reads as a failed proof.
-        const common = git(opts.cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
-        const gitData = common.status === 0 && path.isAbsolute(common.stdout.trim()) ? [common.stdout.trim()] : []
+        // The common gitdir the host decided, not the one the folder's `.git` file names (CYAU-323).
+        const common = resolveGitLayout(opts.cwd)?.commonDir
+        const gitData = common ? [common] : []
         // The local database is reached through its socket folder, shown explicitly: the network stays off. A folder
         // that would show a hidden path again stays as the cage has it.
         const hidden = emulatorIo.hiddenPaths()

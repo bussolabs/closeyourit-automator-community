@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {redactSecrets} from './secret-redaction'
+import {runGuardedGit} from './ticket-repo-guard'
 
 /**
  * Installs the tools a repository pins in its mise config before an agent session (CYAU-250).
@@ -113,11 +114,11 @@ const failure = (result: ToolsExecResult, command: string): string =>
 
 /** Only detection happens here; all project code runs under the repository setup containment. */
 async function provisionLibraries(
-  exec: ToolsExec, repoPath: string, ref: string, cwd: string, signal?: AbortSignal,
+  show: (file: string) => Promise<ToolsExecResult>, repoPath: string, ref: string, cwd: string, signal?: AbortSignal,
   prepare?: (repoPath: string, ref: string, cwd: string, signal?: AbortSignal) => Promise<void>,
 ): Promise<LibrariesOutcome | undefined> {
   for (const file of LIBRARY_FILES) {
-    const shown = await exec('git', ['-C', repoPath, 'show', `${ref}:${file}`], {timeoutMs: GIT_TIMEOUT_MS, signal})
+    const shown = await show(file)
     if (shown.code !== 0) return undefined
   }
   await (prepare ?? (await import('./repository-setup')).prepareRubyLibraries)(repoPath, ref, cwd, signal)
@@ -131,12 +132,19 @@ export async function provisionRepoTools(
   options: {exec?: ToolsExec; signal?: AbortSignal; cwd?: string; prepareLibraries?: Parameters<typeof provisionLibraries>[5]} = {},
 ): Promise<ToolsOutcome> {
   const exec = options.exec ?? defaultExec
+  // CYAU-323 — the managed checkout's config is one a session can write: the files are read through the host's guard.
+  // An injected exec (tests) receives the plain command.
+  const show = async (file: string): Promise<ToolsExecResult> => {
+    if (options.exec) return options.exec('git', ['-C', repoPath, 'show', `${ref}:${file}`], {timeoutMs: GIT_TIMEOUT_MS, signal: options.signal})
+    const shown = runGuardedGit(['show', `${ref}:${file}`], repoPath, {timeoutMs: GIT_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES})
+    return {code: shown.status ?? 1, stdout: shown.stdout, stderr: shown.stderr}
+  }
   const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'closeyourit-tools-'))
   try {
     let found = 0
     let ruby = false
     for (const file of TOOL_CONFIG_FILES) {
-      const shown = await exec('git', ['-C', repoPath, 'show', `${ref}:${file}`], {timeoutMs: GIT_TIMEOUT_MS, signal: options.signal})
+      const shown = await show(file)
       if (shown.code !== 0) continue
       fs.writeFileSync(path.join(copy, file), shown.stdout)
       found += 1
@@ -155,7 +163,7 @@ export async function provisionRepoTools(
     }
     let libraries: LibrariesOutcome | undefined
     try {
-      if (found > 0) libraries = await provisionLibraries(exec, repoPath, ref, options.cwd ?? repoPath, options.signal, options.prepareLibraries)
+      if (found > 0) libraries = await provisionLibraries(show, repoPath, ref, options.cwd ?? repoPath, options.signal, options.prepareLibraries)
     } catch (error) {
       libraries = {status: 'failed', detail: redactSecrets(error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ').slice(0, 400)}
     }

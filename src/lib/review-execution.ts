@@ -32,6 +32,7 @@ import {redactSecrets} from './secret-redaction'
 import {sanitizeMultiline} from './output'
 import {strictObjectContract} from './structured-schema'
 import {MANAGED_IGNORE_PATTERNS} from './workspace'
+import {GUARDED_GIT_CONFIG_ARGS, GUARDED_GIT_ENV} from './ticket-repo-guard'
 import {AutomatorError, ErrorCodes} from '../errors/error-codes'
 
 const MAX_REVIEW_OUTPUT_BYTES = 256 * 1024
@@ -39,18 +40,8 @@ const MAX_REVIEW_DIFF_BYTES = 512 * 1024
 // CYAU-268 — a diff above one review's budget is read in parts of MAX_REVIEW_DIFF_BYTES, up to this total.
 const MAX_REVIEW_TOTAL_DIFF_BYTES = 4 * 1024 * 1024
 const SYSTEM_GIT_BIN = '/usr/bin/git'
-const GIT_NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null'
-const SAFE_GIT_CONFIG_ARGS = [
-  '--no-pager',
-  '-c', 'core.fsmonitor=false',
-  '-c', 'core.untrackedCache=false',
-  '-c', `core.hooksPath=${GIT_NULL_DEVICE}`,
-  '-c', `core.attributesFile=${GIT_NULL_DEVICE}`,
-  '-c', 'diff.external=',
-  '-c', 'submodule.recurse=false',
-  '-c', 'protocol.allow=never',
-  '-c', 'credential.helper=',
-] as const
+// CYAU-323 — the same pinned program keys as every other host-side git call on a working copy.
+const SAFE_GIT_CONFIG_ARGS = GUARDED_GIT_CONFIG_ARGS
 const COMMON_REVIEW_ENV_KEYS = [
   'PATH',
   'HOME',
@@ -382,12 +373,8 @@ export function buildReviewGitEnvironment(
   forbiddenRoots: string[] = [],
 ): NodeJS.ProcessEnv {
   const environment: NodeJS.ProcessEnv = {
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: GIT_NULL_DEVICE,
-    GIT_ATTR_NOSYSTEM: '1',
-    GIT_NO_REPLACE_OBJECTS: '1',
+    ...GUARDED_GIT_ENV,
     GIT_OPTIONAL_LOCKS: '0',
-    GIT_TERMINAL_PROMPT: '0',
   }
   for (const key of ['PATH', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'LC_CTYPE'] as const) {
     if (source[key] !== undefined) environment[key] = key === 'PATH'
