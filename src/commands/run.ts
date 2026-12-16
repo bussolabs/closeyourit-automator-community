@@ -3,7 +3,7 @@ import {Args, Flags} from '@oclif/core'
 import {BaseCommand} from '../base'
 import {loadPlaybook} from '../lib/playbook'
 import {buildCommand} from '../lib/executor'
-import {ClaudeRuntime, CodexRuntime, SpawnRuntime} from '../lib/runtime'
+import {AcpRuntime, ClaudeRuntime, CodexRuntime, SpawnRuntime} from '../lib/runtime'
 import {loadSecrets, secretCapabilities} from '../lib/config'
 import {logsDir, playbookPath} from '../lib/paths'
 import {AutomatorError, ErrorCodes} from '../errors/error-codes'
@@ -51,9 +51,10 @@ export default class Run extends BaseCommand {
     }
 
     // Route by type: claude → ClaudeRuntime (guardrail gate + is_error), codex → CodexRuntime (sandbox,
-    // outcome via exit code), the others → SpawnRuntime.
-    const runtime =
-      action.type === 'claude' ? new ClaudeRuntime() : action.type === 'codex' ? new CodexRuntime() : new SpawnRuntime()
+    // outcome via exit code), acp → AcpRuntime (CYAU-288, agent protocol in the Codex sandbox), the others → SpawnRuntime.
+    const runtime = action.type === 'claude'
+      ? new ClaudeRuntime()
+      : action.type === 'codex' ? new CodexRuntime() : action.type === 'acp' ? new AcpRuntime() : new SpawnRuntime()
     const result = await runtime.execute(args.action, action, {
       playbookDir,
       logDir: logsDir(),

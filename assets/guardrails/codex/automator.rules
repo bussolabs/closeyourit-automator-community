@@ -54,6 +54,47 @@ prefix_rule(
   justification = "Wrapper shell vietato: può occultare comandi sensibili alla policy.",
 )
 
+# CYAU-309 — the session's GitHub token can merge and publish releases. Codex rules can only forbid, so every
+# family that writes, publishes or reads the token is forbidden whole, not one variant at a time: a new verb in
+# these families stays forbidden. What remains for the agent is reading and commenting a pull request.
+prefix_rule(
+  pattern = [["gh", "/usr/bin/gh", "/usr/local/bin/gh", "/opt/homebrew/bin/gh", "/bin/gh"], [
+    "api", "auth", "release", "repo", "workflow", "secret", "variable", "ruleset", "extension", "alias",
+    "gist", "codespace", "cache", "config", "attestation", "project", "label", "issue",
+  ]],
+  decision = "forbidden",
+  justification = "gh: unioni, rilasci, chiamate dirette a GitHub e lettura della chiave passano solo dagli strumenti ufficiali.",
+)
+
+prefix_rule(
+  pattern = [["gh", "/usr/bin/gh", "/usr/local/bin/gh", "/opt/homebrew/bin/gh", "/bin/gh"], "pr", [
+    "merge", "ready", "edit", "close", "reopen", "review", "checkout", "lock", "unlock", "update-branch", "revert",
+    "-R", "--repo",
+  ]],
+  decision = "forbidden",
+  justification = "gh pr: l'agente apre, legge e commenta la proposta; unirla o approvarla spetta alla revisione.",
+)
+
+prefix_rule(
+  pattern = [["gh", "/usr/bin/gh", "/usr/local/bin/gh", "/opt/homebrew/bin/gh", "/bin/gh"], "run", [
+    "rerun", "cancel", "delete", "download", "-R", "--repo",
+  ]],
+  decision = "forbidden",
+  justification = "gh run: l'agente legge i controlli, non li rilancia né li annulla.",
+)
+
+prefix_rule(
+  pattern = [["printenv", "/usr/bin/printenv", "/bin/printenv"]],
+  decision = "forbidden",
+  justification = "Lettura dell'ambiente vietata: contiene la chiave di GitHub della sessione.",
+)
+
+prefix_rule(
+  pattern = ["mise", "exec", "--", ["gh", "printenv"]],
+  decision = "forbidden",
+  justification = "gh dietro mise vietato alla sessione agente.",
+)
+
 prefix_rule(
   pattern = ["mise", "exec", "--", ["git", "bin/git", "kamal", "bin/kamal", "psql", "mysql", "sqlite3"]],
   decision = "forbidden",

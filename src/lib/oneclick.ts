@@ -200,10 +200,19 @@ export interface AuthProbes {
  * Auth stage (device flow): missing gh/cyi/claude → blocked with the login instructions (it does NOT run the device
  * flows, it prints them). Codex is OPTIONAL (cross review): its absence does NOT block, it is only a suggestion.
  */
-export function authOutcome(probes: AuthProbes, engine: 'claude' | 'codex' = LOCAL_WORK_ENGINE): StageOutcome {
+export function authOutcome(probes: AuthProbes, engine: 'claude' | 'codex' | 'opencode' = LOCAL_WORK_ENGINE): StageOutcome {
   const instructions: string[] = []
   if (!probes.github) instructions.push("gh non autenticata: esegui 'gh auth login' (scope repo)")
   if (!probes.cyi) instructions.push("cyi non autenticata: esegui 'cyi login' (device flow)")
+  // CYAU-288 — OpenCode reaches its models with the organization key, not a sign-in; Claude reviews its work.
+  if (engine === 'opencode') {
+    if (instructions.length > 0) {
+      return {status: 'blocked', detail: `autenticazioni richieste mancanti: ${instructions.length}`, instructions}
+    }
+    return {status: 'completed', detail: probes.claudeAuth
+      ? 'gh/cyi signed in; claude (reviewer) signed in'
+      : "gh/cyi signed in; claude (reviewer) not signed in: run 'claude login' as the service user"}
+  }
   // CYRA-921 — a machine that works with Codex needs Codex signed in; Claude becomes the optional reviewer.
   if (engine === 'codex') {
     if (!probes.codex) instructions.push("codex not signed in for the service: run 'codex login' as the service user")

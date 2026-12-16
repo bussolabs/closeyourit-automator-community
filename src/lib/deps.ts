@@ -2,7 +2,7 @@ import {spawnSync} from 'node:child_process'
 import {runProcessProbe, type ProcessProbeOptions} from './process-probe'
 import {CLAUDE_LOCAL_AUTH_ENV} from './env-capabilities'
 import {orgClaudeCredential} from './org-claude-credential'
-import {LOCAL_WORK_ENGINE} from './models'
+import {LOCAL_WORK_ENGINE, OPENCODE_VERSION} from './models'
 
 // SERVICE-equivalent environment for the Claude auth probe. The systemd daemon runs as the user and
 // inherits HOME (→ local `claude login` credentials) and PATH, but NOT the ephemeral exports of the installation shell.
@@ -93,19 +93,20 @@ export const DEPS: Dep[] = [
     name: 'codex',
     bin: 'codex',
     versionCmd: 'codex --version',
-    required: LOCAL_WORK_ENGINE === 'codex',
+    // CYAU-288 — OpenCode has no sandbox of its own and works inside Codex's.
+    required: LOCAL_WORK_ENGINE === 'codex' || LOCAL_WORK_ENGINE === 'opencode',
     managedBy: 'setup',
     install: {cmd: 'npm install -g @openai/codex', sudo: false},
   },
   {
-    // CYAU-228: OpenCode only reviews, and only when the server names it for this machine. Optional: a machine
-    // that reviews with it and lacks it takes no work, which the server decides from the declared runtimes.
+    // CYAU-228: OpenCode reviews when the server names it for this machine; a machine that lacks it takes no work,
+    // which the server decides from the declared runtimes. CYAU-288: a machine set to work with it requires it.
     name: 'opencode',
     bin: 'opencode',
     versionCmd: 'opencode --version',
-    required: false,
+    required: LOCAL_WORK_ENGINE === 'opencode',
     managedBy: 'setup',
-    install: {cmd: 'npm install -g opencode-ai@1.18.32', sudo: false},
+    install: {cmd: `npm install -g opencode-ai@${OPENCODE_VERSION}`, sudo: false},
   },
   {
     name: 'gh',

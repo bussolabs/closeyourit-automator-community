@@ -32,7 +32,8 @@ import {
   type ReviewFinding,
   type ReviewMode,
 } from './review'
-import {isRuntimeId, type ReviewerId, type RuntimeAvailability, type RuntimeId} from './route'
+import {isRuntimeId, reviewImplementer, type ReviewerId, type RuntimeAvailability, type RuntimeId} from './route'
+
 import {
   defaultCheckRunner,
   evaluateGate,
@@ -95,6 +96,11 @@ import {
 import {interruptedConversationFolder} from './agent-conversation'
 import {agentConversationsDir, worktreesDir} from './paths'
 
+
+/** OpenCode's same-engine reviewer is OpenCode, even when review selection maps its work to Codex. */
+function namedReviewer(input: {runtime: string; reviewMode?: ReviewMode; reviewer?: ReviewerId}): ReviewerId | undefined {
+  return input.reviewer ?? (input.runtime === 'opencode' && input.reviewMode === 'same' ? 'opencode' : undefined)
+}
 
 /**
  * Minimum policy of the installed automator: the worktree can declare it in YAML, but not weaken it. Since the
@@ -963,7 +969,8 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
       ): Promise<TicketRunAfterResult> => {
         verifyAgain()
         if (signal?.aborted || input.signal?.aborted) throw new Error('ciclo automatico annullato')
-        const implementer = input.runtime
+        // CYAU-288 — OpenCode's work is reviewed as Codex work would be (by Claude), unless a reviewer is named.
+        const implementer = reviewImplementer(input.runtime)
         if (!isRuntimeId(implementer)) throw new Error(`runtime implementer non revisionabile: ${implementer}`)
 
         let gate = persistedGate
@@ -1068,7 +1075,7 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
         }
 
         if (currentPhase() === 'verifying') move('reviewing', prepared, 'success', undefined, gateEvidence)
-        const selection = chooseReviewer(implementer, input.reviewMode, input.reviewer)
+        const selection = chooseReviewer(implementer, input.reviewMode, namedReviewer(input))
         let execution: ReviewExecutionResult
         try {
           if (!snapshot || snapshotFailure) throw new Error('snapshot review non attestabile')
@@ -1176,7 +1183,7 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
               reviewFault = fault
               return {status: 'unavailable' as const, summary: `Rilettura sul diff non eseguibile: ${motivo}.`, depth: 'diff' as const}
             }
-            const implementer = input.runtime
+            const implementer = reviewImplementer(input.runtime)
             // Not the work's fault and not worth a retry either: this run was handed a runtime nobody can review.
             if (!isRuntimeId(implementer)) return nonDisponibile('runtime implementer non revisionabile', 'unavailable')
             const previousFindings = input.previousFindings?.length ? input.previousFindings : undefined
@@ -1210,7 +1217,7 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
               )
             }
 
-            const selection = chooseReviewer(implementer, input.reviewMode, input.reviewer)
+            const selection = chooseReviewer(implementer, input.reviewMode, namedReviewer(input))
             let execution: ReviewExecutionResult
             try {
               execution = await executeReview({
@@ -1285,7 +1292,7 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
             const arbitration = await arbitrate({
               previous: previousFindings,
               confirmed: execution.confirmedPreviousFindings,
-              implementer,
+              implementer: input.runtime === 'opencode' ? 'opencode' : implementer,
               reviewer: execution.reviewer,
               cwd: prepared.worktreePath,
               // The same masked diff the reviewer read: the third engine may have no tools to open a file with.

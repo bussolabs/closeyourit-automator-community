@@ -1,6 +1,6 @@
 import {hostEngines} from './host-engines'
 import {type ConfirmedPreviousFinding} from './review-execution'
-import {REVIEWER_IDS, type ReviewerId, type RuntimeAvailability, type RuntimeId} from './route'
+import {REVIEWER_IDS, type ReviewerId, type RuntimeAvailability, type WorkEngineId} from './route'
 import {redactSecrets} from './secret-redaction'
 import {runSupporterSession, type SupporterRun} from './supporter'
 import {type PreviousReviewFinding} from './ticket-coordinator'
@@ -119,7 +119,7 @@ export function disputesOf(
  * then the disagreement stays with a person.
  */
 export function chooseArbiter(
-  implementer: RuntimeId,
+  implementer: WorkEngineId,
   reviewer: ReviewerId | null,
   opts: {availability?: RuntimeAvailability; supporter?: ReviewerId | null} = {},
 ): ReviewerId | null {
@@ -249,7 +249,7 @@ function readDecisions(raw: readonly unknown[]): ArbiterDecision[] {
 export interface ArbitrationRequest {
   previous: readonly PreviousReviewFinding[] | undefined
   confirmed: readonly ConfirmedPreviousFinding[] | undefined
-  implementer: RuntimeId
+  implementer: WorkEngineId
   reviewer: ReviewerId | null
   /** The ticket's worktree: the arbiter session is confined to it, read-only. */
   cwd: string

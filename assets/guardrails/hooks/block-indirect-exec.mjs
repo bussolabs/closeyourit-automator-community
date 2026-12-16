@@ -17,22 +17,57 @@ import * as path from 'node:path'
 
 // Interpreters that run a SCRIPT passed as the first argument: allowed ONLY if that script lives inside the
 // trusted skill bundle. A flag before the script (`-c`, `-e`, `-p`, `run`…) makes the code inline or
-// indirect and controlled by the agent → never exempt.
-const SCRIPT_INTERPRETERS = new Set([
-  'sh', 'bash', 'zsh', 'dash', 'ksh', 'node', 'deno', 'bun', 'python', 'python2', 'python3',
-  'ruby', 'perl', 'php', 'tsx', 'ts-node', 'Rscript', 'pwsh', 'osascript',
-])
+// indirect and controlled by the agent → never exempt. CYAU-309: a version in the name (`python3.12`,
+// `node24`, `ruby3.3`, `perl5.36`) is the same interpreter.
+const SCRIPT_INTERPRETER = new RegExp(`^(?:${[
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'fish', 'csh', 'tcsh', 'busybox', 'node', 'nodejs', 'deno', 'bun',
+  'python', 'pypy', 'ruby', 'perl', 'php', 'tsx', 'ts-node', 'Rscript', 'pwsh', 'osascript', 'lua', 'luajit',
+  'tclsh', 'wish', 'elixir', 'julia', 'guile', 'jshell',
+].join('|')})[\\d.-]*$`)
 // Task runners and shell wrappers can execute repository-controlled code. Checks must use the
 // isolated gate helper, including when mise supplies the runtime.
 const OPAQUE_LAUNCHERS = new Set([
   'env', 'command', 'exec', 'xargs', 'make', 'npm', 'pnpm', 'yarn', 'mise', 'source', 'eval', '.', 'sudo', 'doas',
+  'npx', 'pnpx', 'bunx', 'uvx', 'pipx', 'bundle', 'bundler', 'rake', 'gem', 'cargo', 'go', 'uv', 'poetry',
 ])
-// Prefixes that run "the rest of the line" as a command: they are skipped (with their options/durations) and the
-// real launcher that follows is evaluated, so `nohup cyi …` stays allowed but `timeout 60 bash x.sh` does not.
-const TRANSPARENT_PREFIXES = new Set(['nohup', 'timeout', 'nice', 'time', 'stdbuf', 'ionice', 'watch'])
+// CYAU-309 — prefixes that run "the rest of the line" as a command: a CLOSED list. They are skipped (with their
+// options/durations) and the real launcher that follows is evaluated, so `nohup cyi …` stays allowed but
+// `timeout 60 bash x.sh` does not. Any other prefix (`setsid`, `watch`, `flock`, `chroot`) is unknown and refused.
+const TRANSPARENT_PREFIXES = new Set(['nohup', 'timeout', 'nice', 'time', 'stdbuf', 'ionice'])
+// Shell keywords that precede a command (`if cmd`, `do cmd`) are skipped like a prefix; the ones that close a
+// block carry no command. A `for` header names variables and words, never a command.
+const KEYWORD_PREFIXES = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{'])
+const KEYWORDS_WITHOUT_COMMAND = new Set(['fi', 'done', '}', 'for'])
 // `find` can run commands with these predicates: then it is an indirect launcher; without them, it stays a read.
 const FINDLIKE = new Set(['find', 'gfind'])
 const FIND_EXEC_FLAGS = new Set(['-exec', '-execdir', '-ok', '-okdir', '-delete'])
+// CYAU-309 — the commands the session may run by name: a CLOSED list. Each one reads, searches or moves files in
+// the worktree and never runs a command named in its arguments; git, gh and cyi are narrowed by their own hooks.
+// The text tools that can run a command are allowed only in their reading forms (see readOnlyFormViolation).
+// Tests and checks run through the gate helper of the skill bundle, never through a package runner.
+const KNOWN_COMMANDS = new Set([
+  'cd', 'pwd', 'echo', 'printf', 'test', '[', '[[', 'true', 'false', 'sleep', 'date', 'which', 'type',
+  'ls', 'tree', 'cat', 'head', 'tail', 'wc', 'nl', 'tac', 'rev', 'fold', 'column', 'paste', 'join', 'comm',
+  'grep', 'egrep', 'fgrep', 'rg', 'find', 'gfind', 'sed', 'sort', 'uniq', 'cut', 'tr', 'jq', 'diff', 'cmp',
+  'file', 'stat', 'du', 'df', 'realpath', 'readlink', 'dirname', 'basename', 'od', 'xxd', 'hexdump', 'strings',
+  'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'base64', 'seq', 'whoami', 'id', 'uname', 'hostname', 'ps', 'pgrep',
+  'mkdir', 'touch', 'cp', 'mv', 'rm', 'rmdir', 'ln', 'chmod', 'tee',
+  'git', 'gh', 'cyi', 'closeyourit', 'curl', 'wget', 'pg_isready',
+])
+const ALLOWED_HINT =
+  'Ammessi: lettura e ricerca (ls, cat, head, tail, grep, rg, find senza -exec, sed -n, sort, jq, diff), ' +
+  'file nel worktree (mkdir, cp, mv, rm, touch), git e gh nelle forme consentite, cyi, ' +
+  'e gli script del bundle skill (node <bundle>/scripts/…). Test e controlli si lanciano col gate del bundle (gate.mjs).'
+// `sed` in its reading forms only: line ranges, patterns, prints and substitutions written to stdout. The `e`
+// command and flag run a shell command, `w`/`W` write files, `-i` rewrites them, `-f` reads a script file.
+const SED_REGEX = String.raw`/(?:[^/\\\n]|\\.)*/`
+const SED_ADDRESS = String.raw`(?:\d+|\$|${SED_REGEX})(?:,(?:\d+|\$|${SED_REGEX}))?`
+const SED_COMMAND = String.raw`(?:[pdqP=]|s${SED_REGEX}(?:[^/\\\n]|\\.)*/[gpIiMm0-9]*)`
+const SED_PIECE = String.raw`\s*(?:${SED_ADDRESS}\s*)?!?\s*${SED_COMMAND}\s*`
+const SED_READ_SCRIPT = new RegExp(`^${SED_PIECE}(?:;${SED_PIECE})*;?\\s*$`)
+const SED_FLAGS = /^-[nErsuz]+$/
+const SED_FLAGS_WITH_SCRIPT = /^-[nErsuz]*e$/
+const SED_LONG_FLAGS = new Set(['--quiet', '--silent', '--regexp-extended', '--separate', '--unbuffered', '--null-data', '--posix', '--debug', '--sandbox'])
 
 // Metacharacters the shell expands/globs: one left over here (after substituting only the known CLAUDE_PLUGIN_ROOT)
 // makes the token statically unresolvable → fail-closed where it matters (launcher or script arg).
@@ -73,10 +108,11 @@ function evaluateCommand(command, pluginRoot, session) {
   if (DYNAMIC_SHELL_SYNTAX.test(launcher)) return blocked('un launcher costruito da espansioni o glob')
 
   const base = launcherBase(launcher)
+  if (KEYWORDS_WITHOUT_COMMAND.has(launcher)) return {blocked: false}
   if (FINDLIKE.has(base) && args.some((arg) => FIND_EXEC_FLAGS.has(arg))) {
     return blocked(`"${base}" con un predicato che esegue comandi (-exec/-delete)`)
   }
-  if (SCRIPT_INTERPRETERS.has(base)) {
+  if (SCRIPT_INTERPRETER.test(base)) {
     const scriptArg = args[0]
     if (scriptArg === undefined) return blocked(`l'interprete "${base}" senza uno script del bundle`)
     if (scriptArg.startsWith('-')) return blocked(`l'interprete "${base}" con codice inline o opzioni`)
@@ -88,12 +124,48 @@ function evaluateCommand(command, pluginRoot, session) {
     if (resolvesInsidePlugin(launcher, pluginRoot)) return authorizeHelper(launcher, args, pluginRoot, session)
     return blocked('un file eseguibile fuori dal bundle skill')
   }
-  // Ordinary command resolved from PATH (cyi, git, gh, ls, cat, mise…): not this hook's vector; git and the
-  // production/DB patterns stay covered by the other Bash hooks.
+  // CYAU-309 — a command resolved from PATH runs only if it is in the closed list: a name nobody listed could
+  // be a launcher (`setsid`, `watch`, `script`) running a file the other hooks never read.
+  if (!KNOWN_COMMANDS.has(base)) {
+    return {
+      blocked: true,
+      reason: `guardrail exec-indiretto: il comando "${base}" non è nell'elenco dei comandi ammessi. ${ALLOWED_HINT}`,
+    }
+  }
+  const violation = readOnlyFormViolation(base, args)
+  if (violation) return blocked(violation)
   return {blocked: false}
 }
 
-/** The real launcher, skipping env assignments, redirections and transparent prefixes (with their options). */
+/** The reason a text tool that can run a command is used outside its reading forms, or null. */
+function readOnlyFormViolation(base, args) {
+  if (base === 'sort' && args.some((arg) => arg.startsWith('--compress-program'))) return '"sort --compress-program"'
+  if (base === 'rg' && args.some((arg) => arg === '--pre' || arg.startsWith('--pre='))) return '"rg --pre"'
+  if (base !== 'sed') return null
+  const scripts = []
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]
+    if (arg === '--') break
+    if (SED_FLAGS_WITH_SCRIPT.test(arg) || arg === '--expression') scripts.push(args[++i] ?? '')
+    else if (arg.startsWith('--expression=')) scripts.push(arg.slice('--expression='.length))
+    else if (arg.startsWith('-') && !SED_FLAGS.test(arg) && !SED_LONG_FLAGS.has(arg)) {
+      return `"sed ${arg}" (sono ammesse solo le forme di lettura, come sed -n '1,20p')`
+    }
+  }
+  // Without -e the first operand is the script; with -e every operand is a file.
+  if (scripts.length === 0) {
+    const script = args.find((arg) => !arg.startsWith('-'))
+    if (script === undefined) return null
+    scripts.push(script)
+  }
+  const unsafe = scripts.find((script) => !SED_READ_SCRIPT.test(script))
+  return unsafe === undefined ? null : `"sed" con uno script che non è di sola lettura (sono ammesse righe, ricerche, p e s///)`
+}
+
+/**
+ * The real launcher, skipping env assignments, redirections, the transparent prefixes (with their options) and
+ * the keywords that precede a command.
+ */
 function findLauncher(tokens) {
   let i = 0
   for (;;) {
@@ -103,6 +175,10 @@ function findLauncher(tokens) {
     if (i >= tokens.length) break
     if (TRANSPARENT_PREFIXES.has(launcherBase(tokens[i]))) {
       i = skipPrefixArgs(tokens, i + 1)
+      continue
+    }
+    if (KEYWORD_PREFIXES.has(tokens[i])) {
+      i += 1
       continue
     }
     break
@@ -116,7 +192,7 @@ function skipPrefixArgs(tokens, from) {
   while (i < tokens.length) {
     const token = tokens[i]
     if (token === '--') return i + 1
-    if (token.startsWith('-') || /^\d+$/u.test(token)) {
+    if (token.startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/u.test(token)) {
       i += 1
       continue
     }

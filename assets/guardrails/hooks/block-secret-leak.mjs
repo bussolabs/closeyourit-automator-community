@@ -26,7 +26,16 @@ export const SECRET_PATTERNS = [
 // detection only needs to recognise it.
 const GIT_PUSH = /(?:^|[\s;&|(])git\s+push\b/
 // Tools that send text to CloseYourIt, GitHub or any allowed host.
-const OUTBOUND_TOOL = /(?:^|[\s;&|(])(?:cyi|closeyourit|gh|curl|wget)\b/
+// An agent can change a file between inspection and upload. Only the trusted delivery
+// process can send a checked snapshot. Keep the hook and wrapper in sync via the parity tests.
+function uncheckedBody(command) {
+  const text = command.replace(/\\\r?\n/g, '').replace(/['"\\]/g, '')
+  if (!/(?:^|[\s;&|(/])(?:cyi|closeyourit|gh|curl|wget)(?=\s)/.test(text)) return false
+  if (/\s(?:--(?:[\w-]+-file|input|upload-file|form|config|json-file)(?:[=\s]|$)|-[FTK])/.test(text)) return true
+  return /(?:^|[\s;&|(/])curl\s/.test(text) && /(?:\s(?:--(?:data(?:-binary|-urlencode)?|json|header)(?:=|\s+)|-[dH]\s*)(?:\S+=)?@)/.test(text)
+}
+
+const OUTBOUND_TOOL = /(?:^|[\s;&|(/])(?:cyi|closeyourit|gh|curl|wget)\b/
 
 /** @param {string} text @returns {string | null} The name of the first credential shape found. */
 export function findSecret(text) {
@@ -56,7 +65,8 @@ export function unpushedContent(cwd) {
 export function evaluate(command, deps) {
   if (typeof command !== 'string') return {blocked: false}
 
-  if (OUTBOUND_TOOL.test(command)) {
+  if (uncheckedBody(command)) return {blocked: true, reason: 'Use an inline request body or the checked delivery process.'}
+  if (OUTBOUND_TOOL.test(command.replace(/['"\\]/g, ''))) {
     const shape = findSecret(command)
     if (shape) return {blocked: true, reason: `guardrail secret: the command line carries a credential (${shape}); it must not leave the machine.`}
   }

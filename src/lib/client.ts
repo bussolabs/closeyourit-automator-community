@@ -9,7 +9,7 @@ import {parseSkillsManifest, type SkillsManifest} from './skills-manifest'
 import {type LiveRecord} from './live-spool'
 import {isExecutionPhase, type ExecutionPhase} from './phase-profile'
 import {isReviewMode, type ReviewFinding, type ReviewMode} from './review'
-import {isReviewerId, isRuntimeId, type ReviewerId, type RuntimeId} from './route'
+import {isReviewerId, isRuntimeId, isWorkEngineId, type ReviewerId, type RuntimeId, type WorkEngineId} from './route'
 
 // HTTP client to CloseYourIt: the org token authenticates only the host bootstrap; the revocable host bearer
 // authenticates all operations. Best-effort: a network error does NOT bring down the daemon.
@@ -259,8 +259,8 @@ export interface LeaseRequest {
 // authoritative phase (`execution_phase`) and the profile fingerprint (`profile_digest`) — the automator derives
 // runtime/skill from the phase via the `phase-profile` twin (the server does not send the profile). The `agent` slug is
 // retired (pure host-first → null). Extracted as optional for parsing robustness (like agent/run_id).
-/** CYRA-921 — the engines that can do a machine's work. */
-export type WorkEngine = 'claude' | 'codex'
+/** CYRA-921 — the engines that can do a machine's work. CYAU-288: OpenCode too, through the agent protocol engine. */
+export type WorkEngine = WorkEngineId
 
 export interface Lease {
   ticket: string
@@ -311,7 +311,7 @@ export function isReviewDepth(value: unknown): value is ReviewDepth {
 }
 
 export interface AttemptDelivery {
-  runtime: 'claude' | 'codex'
+  runtime: WorkEngineId
   reviewer_runtime: ReviewerId
   result: Record<string, unknown>
   /**
@@ -530,8 +530,9 @@ function parseLease(body: unknown): Lease | null {
   // CYAU-226 — same rule: an engine this host does not know is dropped and `review_mode` decides.
   if (isReviewerId(d.reviewer)) lease.reviewer = d.reviewer
   if (typeof d.reviewer_model === 'string' && d.reviewer_model.trim()) lease.reviewer_model = d.reviewer_model.trim()
-  // CYRA-921 — same rule: an unknown engine is dropped, never guessed.
-  if (d.work_engine === 'claude' || d.work_engine === 'codex') lease.work_engine = d.work_engine
+  // CYRA-921 — same rule: an unknown engine is dropped, never guessed. CYAU-288: `opencode` is known; until the
+  // server names it, no ticket runs on the agent protocol engine.
+  if (isWorkEngineId(d.work_engine)) lease.work_engine = d.work_engine
   if (typeof d.work_model === 'string' && d.work_model.trim()) lease.work_model = d.work_model.trim()
   // CYRA-621 — checked shape: a number that is not a number is not passed to the session as if
   // it were, and an abbreviated identifier identifies nothing.

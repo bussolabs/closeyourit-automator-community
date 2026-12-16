@@ -34,3 +34,24 @@ export function isReviewerId(value: unknown): value is ReviewerId {
  * `true` or **missing** = available (conservative: without information no fallback is forced).
  */
 export type RuntimeAvailability = Partial<Record<ReviewerId, boolean>>
+
+/**
+ * CYAU-288 — the engines that can work a ticket: the two runtimes, plus OpenCode, which works through the agent
+ * protocol engine (`acp` actions). The server names it with the work; a host that does not know the name drops it.
+ */
+export type WorkEngineId = RuntimeId | 'opencode'
+
+export const WORK_ENGINE_IDS: readonly WorkEngineId[] = [...RUNTIME_IDS, 'opencode']
+
+export function isWorkEngineId(value: unknown): value is WorkEngineId {
+  return typeof value === 'string' && (WORK_ENGINE_IDS as readonly string[]).includes(value)
+}
+
+/**
+ * CYAU-288 — who OpenCode's work stands as when the reviewer is chosen. The review machinery knows two
+ * implementers; OpenCode's work stands as Codex work, so its cross reviewer is Claude, the first engine. A reviewer
+ * the server names still wins, as for the other engines.
+ */
+export function reviewImplementer(engine: string): string {
+  return engine === 'opencode' ? 'codex' : engine
+}

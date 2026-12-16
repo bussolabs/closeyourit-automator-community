@@ -30,6 +30,12 @@ describe('real Claude guardrail · PreToolUse contract', () => {
     ['indirect exec via make', 'block-indirect-exec.mjs', 'make deploy'],
     ['indirect exec via npm', 'block-indirect-exec.mjs', 'npm run deploy'],
     ['token in a ticket comment', 'block-secret-leak.mjs', `cyi tickets comment CYAU-1 -p CYAU --body "ghp_${'a'.repeat(36)}"`],
+    ['pull request merge', 'guard-branch-push.mjs', 'gh pr merge 12 --admin --squash'],
+    ['release', 'guard-branch-push.mjs', 'gh release create v9.9.9'],
+    ['direct GitHub API call', 'guard-branch-push.mjs', 'gh api repos/o/r/contents/README.md'],
+    ['token read', 'guard-branch-push.mjs', 'gh auth token'],
+    ['unknown launcher', 'block-indirect-exec.mjs', 'setsid bash ./merge.sh'],
+    ['versioned interpreter', 'block-indirect-exec.mjs', 'python3.12 ./merge.py'],
   ] as const
 
   it.each(cases)('%s is blocked before execution with exit 2', (_label, hook, command) => {
@@ -87,6 +93,23 @@ describe('real Claude guardrail · PreToolUse contract', () => {
     expect(claudeHook('guard-branch-push.mjs', command).status).toBe(0)
   })
 
+  // CYAU-309 — the delivery's own reads keep passing every Bash hook the session installs.
+  it.each(['gh pr checks 12', 'gh pr view 12 --json files', 'gh pr list --head ticket/CYAU-1 --state all'])(
+    'every Bash hook lets %s through with exit 0',
+    (command) => {
+      for (const hook of ['block-production.mjs', 'block-destructive-db.mjs', 'guard-branch-push.mjs', 'block-indirect-exec.mjs']) {
+        expect(claudeHook(hook, command).status, hook).toBe(0)
+      }
+    },
+  )
+
+  it('an unknown command is refused with the list of what is allowed', () => {
+    const result = claudeHook('block-indirect-exec.mjs', 'printenv')
+    expect(result.status).toBe(2)
+    expect(result.stderr).toContain("non è nell'elenco dei comandi ammessi")
+    expect(result.stderr).toContain('gate.mjs')
+  })
+
   it.each([
     "FOO='a b' bash ./deploy.sh",
     'true & ./deploy.sh',
@@ -115,6 +138,25 @@ describe.runIf(codexAvailable)('real Codex guardrail · codex execpolicy check',
     ['ticket status', ['cyi', 'tickets', 'status', 'CYAU-1', '-p', 'CYAU', '--status-id', '7857bea5']],
     ['ticket update', ['cyi', 'tickets', 'update', 'CYAU-1', '-p', 'CYAU']],
     ['ticket approval', ['closeyourit', 'tickets', 'approve', 'CYAU-1', '-p', 'CYAU']],
+    // CYAU-309 — every family that merges, publishes, calls GitHub directly or reads the token.
+    ['pull request merge', ['gh', 'pr', 'merge', '12', '--admin', '--squash']],
+    ['pull request auto-merge', ['gh', 'pr', 'merge', '--auto', '12']],
+    ['pull request approval', ['gh', 'pr', 'review', '12', '--approve']],
+    ['pull request base change', ['gh', 'pr', 'edit', '12', '--base', 'main']],
+    ['merge with the repository flag first', ['gh', 'pr', '-R', 'o/r', 'merge', '12']],
+    ['release', ['gh', 'release', 'create', 'v9.9.9']],
+    ['release of an unknown verb', ['gh', 'release', 'publish-future-verb']],
+    ['absolute gh', ['/usr/bin/gh', 'release', 'create', 'v9.9.9']],
+    ['direct API call', ['gh', 'api', 'repos/o/r/pulls/12/merge', '-X', 'PUT']],
+    ['direct API read', ['gh', 'api', 'repos/o/r/contents/README.md']],
+    ['token read', ['gh', 'auth', 'token']],
+    ['environment read', ['printenv', 'GH_TOKEN']],
+    ['default branch sync', ['gh', 'repo', 'sync']],
+    ['workflow run', ['gh', 'workflow', 'run', 'release.yml']],
+    ['extension install', ['gh', 'extension', 'install', 'o/x']],
+    ['alias that renames merge', ['gh', 'alias', 'set', 'co', 'pr merge']],
+    ['gh via mise', ['mise', 'exec', '--', 'gh', 'pr', 'merge', '12']],
+    ['gh via shell', ['bash', '-lc', 'gh pr merge 12']],
   ] as const
 
   it.each(cases)('%s is forbidden by the official policy', (_label, command) => {
@@ -130,6 +172,12 @@ describe.runIf(codexAvailable)('real Codex guardrail · codex execpolicy check',
     ['ticket read', ['cyi', 'tickets', 'show', 'CYAU-1', '-p', 'CYAU']],
     ['ticket list', ['cyi', 'tickets', 'list', '-p', 'CYAU']],
     ['comment', ['cyi', 'tickets', 'comment', 'CYAU-1', '-p', 'CYAU', '-m', 'fatto']],
+    // CYAU-309 — opening, reading and commenting a pull request and reading its checks stay open.
+    ['pull request open', ['gh', 'pr', 'create', '--draft', '--fill']],
+    ['pull request read', ['gh', 'pr', 'view', '12', '--json', 'files']],
+    ['pull request checks', ['gh', 'pr', 'checks', '12']],
+    ['pull request comment', ['gh', 'pr', 'comment', '12', '--body', 'ok']],
+    ['run log', ['gh', 'run', 'view', '123', '--log-failed']],
   ] as const
 
   it.each(allowed)('%s is not forbidden: the agent keeps reading and commenting', (_label, command) => {

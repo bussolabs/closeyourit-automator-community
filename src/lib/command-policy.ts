@@ -17,6 +17,7 @@ export type PolicyViolation =
   | 'force-push'
   | 'retired-provider'
   | 'managed-secret'
+  | 'github-write'
 
 /** Outcome of the evaluation: allowed, or the first violation with its reason (audit + message to the agent). */
 export interface PolicyDecision {
@@ -131,6 +132,108 @@ const PATH_GLOB = /[*?\[\]~]/u
 const OBFUSCATING_SHELL_SYNTAX = /[\\'"]/u
 const GIT_OR_PUSH = /\b(?:git|push)\b/i
 
+// CYAU-309 — GitHub CLI, the token and the GitHub API: twin of evaluateGitHub in
+// assets/guardrails/hooks/guard-branch-push.mjs, which must give the same verdict on the same command. The
+// token can merge and publish releases, so gh is a closed list: open, list, read and comment a pull request,
+// and read its checks. Merge, release, review, `gh api` (reads included) and `gh auth` are refused.
+const SAFE_GH = /^gh\s+(?:pr\s+(?:create|list|view|diff|checks|comment|status)|run\s+(?:list|view))(?=\s|$)/
+// Commands that never run another command named in their arguments: the word `gh` there is data.
+const NON_LAUNCHING_COMMANDS = new Set([
+  'cat', 'ls', 'echo', 'printf', 'head', 'tail', 'wc', 'stat', 'file', 'du', 'df', 'realpath', 'readlink',
+  'dirname', 'basename', 'pwd', 'cd', 'test', '[', '[[', 'true', 'false', 'grep', 'cut', 'tr', 'uniq', 'cmp',
+  'diff', 'mkdir', 'touch', 'which', 'git', 'cyi', 'closeyourit', 'jq', 'cp', 'mv', 'rm', 'rmdir', 'tee', 'chmod', 'ln',
+])
+const TOKEN_READ = /\$\{?!|\$\{?(?:GH|GITHUB)_(?:ENTERPRISE_)?TOKEN\b|(?:^|[\s'"=:<>(])\/proc(?:\/|\s|$|['")])|(?:^|[\s/'"])environ\b/
+const GH_SAFE_ASSIGNMENTS = /^(?:(?:XDG_CACHE_HOME|GH_PAGER|PAGER|NO_COLOR|GH_PROMPT_DISABLED)=[^\s$`'"\\]*\s+)*/
+const HTTP_CLIENT = /(?:^|[\s/])(?:curl|wget|http|https|xh)(?:\s|$)/i
+const GITHUB_HOST = /github(?:usercontent)?\.com|\bghe\.io\b/i
+const WORD_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/u
+const WORD_REDIRECTION = /^\d*(?:&?>>?|<<?<?|[<>]&?)/u
+const BARE_WORD_REDIRECTION = /^\d*(?:&?>>?|<<?<?|[<>]&?)$/u
+
+/** Simple commands split on `;` `\n` `&` `|` `(` `)` honouring quotes, as the hook does. */
+function simpleCommands(command: string): string[] {
+  const commands: string[] = []
+  let current = ''
+  let quote: string | null = null
+  for (let i = 0; i < command.length; i += 1) {
+    const char = command[i]
+    if (char === '\\' && i + 1 < command.length) {
+      current += char + command[++i]
+    } else if (quote) {
+      current += char
+      if (char === quote) quote = null
+    } else if (char === "'" || char === '"') {
+      quote = char
+      current += char
+    } else if (';\n&|()'.includes(char)) {
+      if (current.trim()) commands.push(current)
+      current = ''
+    } else current += char
+  }
+  if (current.trim()) commands.push(current)
+  return commands
+}
+
+/** Shell words of a simple command, quotes removed but boundaries kept. */
+function shellWords(command: string): string[] {
+  const words: string[] = []
+  let current = ''
+  let has = false
+  let quote: string | null = null
+  for (let i = 0; i < command.length; i += 1) {
+    const char = command[i]
+    if (quote) {
+      if (char === quote) quote = null
+      else if (quote === '"' && char === '\\' && i + 1 < command.length) current += command[++i]
+      else current += char
+    } else if (char === '\\' && i + 1 < command.length) {
+      current += command[++i]
+      has = true
+    } else if (char === "'" || char === '"') {
+      quote = char
+      has = true
+    } else if (/\s/u.test(char)) {
+      if (has) words.push(current)
+      current = ''
+      has = false
+    } else {
+      current += char
+      has = true
+    }
+  }
+  if (has) words.push(current)
+  return words
+}
+
+function commandBase(word: string): string {
+  return word.slice(word.lastIndexOf('/') + 1)
+}
+
+function evaluateGitHub(command: string): PolicyDecision {
+  if (TOKEN_READ.test(command) || TOKEN_READ.test(normalizeShell(command))) {
+    return deny('github-write', 'lettura della chiave di GitHub (variabile, /proc o gh auth)')
+  }
+  for (const simple of simpleCommands(command)) {
+    const words = shellWords(simple)
+    let i = 0
+    while (i < words.length && (WORD_ASSIGNMENT.test(words[i]) || WORD_REDIRECTION.test(words[i]))) {
+      i += !WORD_ASSIGNMENT.test(words[i]) && BARE_WORD_REDIRECTION.test(words[i]) ? 2 : 1
+    }
+    if (i >= words.length) continue
+    const name = commandBase(words[i])
+    const normalized = normalizeShell(simple)
+    if (HTTP_CLIENT.test(normalized) && GITHUB_HOST.test(normalized)) {
+      return deny('github-write', 'chiamata diretta alle interfacce di GitHub')
+    }
+    const runsGh = name === 'gh' || (!NON_LAUNCHING_COMMANDS.has(name) && words.slice(i + 1).some((word) => commandBase(word) === 'gh'))
+    if (runsGh && !SAFE_GH.test(simple.trim().replace(GH_SAFE_ASSIGNMENTS, ''))) {
+      return deny('github-write', 'gh ammesso solo per aprire, elencare, leggere e commentare una proposta e leggerne i controlli')
+    }
+  }
+  return {allowed: true}
+}
+
 function shellSegments(command: string): string[] {
   const segments: string[] = []
   let current = ''
@@ -153,6 +256,15 @@ function shellSegments(command: string): string[] {
   }
   if (current.trim()) segments.push(current)
   return segments
+}
+
+// An agent can change a file between inspection and upload. Only the trusted delivery
+// process can send a checked snapshot. Keep the hook and wrapper in sync via the parity tests.
+function uncheckedBody(command: string) {
+  const text = command.replace(/\\\r?\n/g, '').replace(/['"\\]/g, '')
+  if (!/(?:^|[\s;&|(/])(?:cyi|closeyourit|gh|curl|wget)(?=\s)/.test(text)) return false
+  if (/\s(?:--(?:[\w-]+-file|input|upload-file|form|config|json-file)(?:[=\s]|$)|-[FTK])/.test(text)) return true
+  return /(?:^|[\s;&|(/])curl\s/.test(text) && /(?:\s(?:--(?:data(?:-binary|-urlencode)?|json|header)(?:=|\s+)|-[dH]\s*)(?:\S+=)?@)/.test(text)
 }
 
 function normalizeShell(command: string): string {
@@ -269,6 +381,9 @@ export function evaluateCommand(command: string): PolicyDecision {
     const vault = evaluateCloseYourItCli(segment)
     if (!vault.allowed) return vault
   }
+  if (uncheckedBody(command)) return deny('managed-secret', 'Use an inline request body or the checked delivery process.')
+  const github = evaluateGitHub(command)
+  if (!github.allowed) return github
   // Expansions and substitutions can build the launcher and the verb across several segments (`$g $p`):
   // they are therefore always forbidden, fail-closed. Quoting/escaping is forbidden when it obfuscates a git/push marker.
   if (segments.some(({original}) => DYNAMIC_SHELL_SYNTAX.test(original)) ||
@@ -311,9 +426,10 @@ export function evaluateCommand(command: string): PolicyDecision {
  * Evaluates a playbook ACTION by applying the policy to its INSPECTABLE commands:
  * - the `run` of a **shell** action (command executed directly by Automator);
  * - any `on_failure.run` (always shell) of ANY action;
- * The `run` of a claude/codex action is a PROMPT, not a command: it is NOT evaluated (a prompt that mentions
+ * The `run` of a claude/codex/acp action is a PROMPT, not a command: it is NOT evaluated (a prompt that mentions
  * «deploy» or «push» is legitimate). The INTERNAL commands of those agents are confined by the claude hooks / the
- * codex sandbox (additional provider-specific defence).
+ * codex sandbox (additional provider-specific defence). CYAU-288 — an ACP agent asks before each command, and
+ * `evaluateCommand` judges the request (acp.ts) together with the hooks, inside the Codex sandbox.
  */
 export function evaluateAction(action: Action): PolicyDecision {
   if (action.precondition) {

@@ -25,7 +25,6 @@ describe('parseHostEngines', () => {
     ['engines not an object', {data: {engines: 'codex'}}],
     ['engines as an array', {data: {engines: ['codex', 'codex', 'codex']}}],
     ['an unknown work engine', {data: {engines: {work: 'gemini', reviewer: 'codex', supporter: 'codex'}}}],
-    ['OpenCode as the work engine', {data: {engines: {work: 'opencode', reviewer: 'codex', supporter: 'codex'}}}],
     ['an unknown reviewer', {data: {engines: {work: 'codex', reviewer: 'Codex', supporter: 'codex'}}}],
     ['an unknown supporter', {data: {engines: {work: 'codex', reviewer: 'codex', supporter: 'gpt'}}}],
     ['a missing reviewer', {data: {engines: {work: 'codex', supporter: 'codex'}}}],
@@ -36,6 +35,12 @@ describe('parseHostEngines', () => {
 })
 
 describe('enginesInUse', () => {
+  it('accepts OpenCode work without adding unrelated quota checks', () => {
+    const engines = parseHostEngines({data: {engines: {work: 'opencode', reviewer: 'opencode', supporter: null}}})
+    expect(engines).toEqual({work: 'opencode', reviewer: 'opencode', supporter: null})
+    expect([...enginesInUse(engines)]).toEqual([])
+    expect([...enginesInUse({...engines!, reviewer: 'claude'})]).toEqual([['claude', ['rilettura']]])
+  })
   it('no list → both engines, with no role to name', () => {
     expect([...enginesInUse(null)]).toEqual([['claude', []], ['codex', []]])
   })

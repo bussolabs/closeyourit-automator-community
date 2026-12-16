@@ -8,8 +8,8 @@ import {isRecord, isSafeRunId, quarantineCorruptState, readState, type RunStatus
 import {type RunResult, type SpawnFn, runPrecondition} from './executor'
 import {addRetryFindings} from './claude'
 import {codexSessionUsage, sessionCostUsd, sumTokenUsage, type TokenUsage} from './session-cost'
-import {CLAUDE_MODEL, CODEX_MODEL} from './models'
-import {type AgentRuntime, ClaudeRuntime, CodexRuntime, SpawnRuntime} from './runtime'
+import {CLAUDE_MODEL, CODEX_MODEL, OPENCODE_WORK_MODEL} from './models'
+import {AcpRuntime, type AgentRuntime, ClaudeRuntime, CodexRuntime, SpawnRuntime} from './runtime'
 import {type AgentRunResult, normalizeAgentResult} from './agent-result'
 import {acquire, type IsAlive} from './lock'
 import {appendLogFooter, boundedExcerpt, openLog, prune} from './logger'
@@ -38,7 +38,7 @@ import {
   parseWorkflowReview,
 } from './typed-workflow'
 import {runOpencodeResultReview} from './review-execution'
-import {type ReviewerId} from './route'
+import {type ReviewerId, type WorkEngineId} from './route'
 import {
   cycleLimitBlockedResult, HOST_SYNTHETIC_REVIEW_SUMMARY, PHASES_WITHOUT_REVIEW_SESSION, SERVER_CHECKED_REVIEW_SUMMARY,
   stagingReworkResult, syntheticBlockedResult,
@@ -72,7 +72,7 @@ import {
   shouldRetryReviewFault,
   type ReviewFaultKind,
 } from './review-fault'
-import {liveEventsFromClaude} from './live-events'
+import {createAcpLiveMapper, liveEventsFromClaude} from './live-events'
 import {openLiveSender, type LiveSender} from './live-sender'
 import {openLiveSpool, type LiveRecord} from './live-spool'
 import {openPulseWriter, type PulseWriter, pulsePath} from './session-pulse'
@@ -372,6 +372,8 @@ export interface RunOnceOptions {
   claudeRuntime?: AgentRuntime
   /** Runtime for codex actions (default `CodexRuntime`): sandboxed `codex exec`, outcome via exit code. */
   codexRuntime?: AgentRuntime
+  /** CYAU-288 — runtime for acp actions (default `AcpRuntime`): an agent protocol session in the Codex sandbox. */
+  acpRuntime?: AgentRuntime
   authorizedCwds?: Record<string, string>
   ticketQueues?: Record<string, TicketQueueTarget>
   /** Ticket-level gate run immediately before the runtime. Every stop is recorded and does not start the action. */
@@ -509,14 +511,23 @@ export function hasDiffToReview(result: Record<string, unknown>): boolean {
  * Known implementer spend plus the current session, charged after delivery. Auxiliary spend is local only.
  */
 function deliveryUsage(
-  runtime: 'claude' | 'codex', model: string | undefined, knownCost: number | null, currentStdout: string,
+  runtime: WorkEngineId, model: string | undefined, knownCost: number | null, currentStdout: string,
   knownTokens: TokenUsage | null, costComplete: boolean,
 ): Pick<AttemptDelivery, 'cost_usd' | 'model' | 'token_usage'> {
+  if (runtime !== 'claude' && runtime !== 'codex') {
+    const named = model ?? OPENCODE_WORK_MODEL
+    return named ? {model: named} : {}
+  }
   const usage = {model: model ?? (runtime === 'claude' ? CLAUDE_MODEL : CODEX_MODEL)}
   const current = sessionCostUsd(currentStdout, runtime === 'codex' ? usage.model : undefined)
   const cost = !costComplete || current === null ? null : (knownCost ?? 0) + current
   const tokens = runtime === 'codex' ? sumTokenUsage(knownTokens, codexSessionUsage(currentStdout).tokens) : null
   return {...usage, ...(cost === null ? {} : {cost_usd: cost}), ...(tokens ? {token_usage: tokens} : {})}
+}
+
+/** CYAU-288 — the engine that did the work: the action type, or for the agent protocol engine the agent it drove. */
+function workEngineOf(action: Exclude<Action, {type: 'shell'}>): WorkEngineId {
+  return action.type === 'acp' ? action.agent : action.type
 }
 
 function recordDelivery(
@@ -849,6 +860,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
   const shellRuntime = opts.runtime ?? new SpawnRuntime()
   const claudeRuntime = opts.claudeRuntime ?? opts.runtime ?? new ClaudeRuntime()
   const codexRuntime = opts.codexRuntime ?? opts.runtime ?? new CodexRuntime()
+  const acpRuntime = opts.acpRuntime ?? opts.runtime ?? new AcpRuntime()
 
   try {
     // Corrupt/partial state detection: if the file is not interpretable it is PRESERVED (quarantine)
@@ -1304,7 +1316,9 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
         }
         if (proven.block) browserBlock = proven.block
       }
-      const runtime = effectiveAction.type === 'claude' ? claudeRuntime : effectiveAction.type === 'codex' ? codexRuntime : shellRuntime
+      const runtime = effectiveAction.type === 'claude'
+        ? claudeRuntime
+        : effectiveAction.type === 'codex' ? codexRuntime : effectiveAction.type === 'acp' ? acpRuntime : shellRuntime
       let execution!: {result: RunResult; leaseLost: boolean}
       let result!: RunResult
       let agentResult!: AgentRunResult
@@ -1321,7 +1335,9 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
         // numbering continues across retries, and the sender passes the same lines to the app. The code view is
         // off until the app says the project turned it on: only names and counts are recorded before that.
         const sessionCwd = ticketRun?.authorizedCwd ?? opts.authorizedCwds?.[name]
-        const liveSpool = claimedTicket && sessionCwd && effectiveAction.type === 'claude'
+        // CYAU-288 — an ACP session narrates too: its `session/update` messages become the same steps.
+        const narrates = effectiveAction.type === 'claude' || effectiveAction.type === 'acp'
+        const liveSpool = claimedTicket && sessionCwd && narrates
           ? openLiveSpool(opts.logDir, logName, opts.now)
           : undefined
         const sendLiveEvents = workflowDelivery?.sendLiveEvents
@@ -1332,16 +1348,19 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
         pulse = liveSpool && pulseRunId && isSafeRunId(pulseRunId)
           ? openPulseWriter(pulsePath(pulseRunId, path.join(path.dirname(opts.stateFile), 'pulse')))
           : undefined
+        const acpLive = effectiveAction.type === 'acp' ? createAcpLiveMapper() : undefined
         const onStreamEvent = liveSpool && sessionCwd
           ? (event: Record<string, unknown>) => {
-            const events = liveEventsFromClaude(event, {cwd: sessionCwd, includeCode: liveSender?.includeCode ?? false})
+            const options = {cwd: sessionCwd, includeCode: liveSender?.includeCode ?? false}
+            const events = acpLive ? acpLive(event, options) : liveEventsFromClaude(event, options)
             pulse?.step(events)
             const written = liveSpool.append(events)
             liveSender?.push(written)
           }
           : undefined
         const conversationBase = conversationStore && conversationTicket && conversationPhase && sessionCwd &&
-          effectiveAction.type !== 'shell' && effectiveAction.skill
+          // CYAU-288 — an ACP session is not resumed: it always starts a new conversation.
+          effectiveAction.type !== 'shell' && effectiveAction.type !== 'acp' && effectiveAction.skill
           ? {ticket: conversationTicket, phase: conversationPhase, engine: effectiveAction.type, cwd: sessionCwd}
           : undefined
         // Why the next session must start a new conversation whatever the registry says: a resume just failed.
@@ -1532,9 +1551,11 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
               // The reviewer is the engine the server names (CYAU-226), on both paths (the diff review is run by the
               // cycle with the same selection). Without a name: the other runtime, or the same one when the machine
               // is set to same-engine review (CYRA-921).
+              // CYAU-288 — OpenCode's work: Claude, or OpenCode itself when the machine reviews with the same engine.
+              const engine = workEngineOf(effectiveAction)
               const reviewerRuntimeId: ReviewerId = workflowDelivery.reviewer ?? (workflowDelivery.reviewMode === 'same'
-                ? effectiveAction.type
-                : effectiveAction.type === 'claude' ? 'codex' : 'claude')
+                ? engine
+                : engine === 'claude' ? 'codex' : 'claude')
               if (!structured) {
                 // CYAU-353 — before the block, the same conversation is asked once to rewrite its result, with the
                 // list of errors. It costs one short turn and keeps the work; the block below stays the fallback.
@@ -1615,12 +1636,12 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
                 })
                 const observed = ticketRun ? observedHeadSha(ticketRun.authorizedCwd) : undefined
                 const delivered = await workflowDelivery.deliver({
-                  runtime: effectiveAction.type,
+                  runtime: engine,
                   reviewer_runtime: reviewerRuntimeId,
                   result: synthetic,
                   review: {status: 'accepted', depth: 'result', summary: HOST_SYNTHETIC_REVIEW_SUMMARY},
                   ...(observed ? {observed: {head_sha: observed}} : {}),
-                  ...deliveryUsage(effectiveAction.type, 'model' in effectiveAction ? effectiveAction.model : undefined,
+                  ...deliveryUsage(engine, 'model' in effectiveAction ? effectiveAction.model : undefined,
                                    attemptCostUsd, raw.usageStdout ?? raw.stdout, attemptTokens, attemptCostComplete),
                 })
                 deliveryRecord = recordDelivery(workflowDelivery, {
@@ -1666,12 +1687,12 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
                     if (lifecycleResult.errorCode === ErrorCodes.Cycle.limitReached && ticketCode) {
                       const observed = ticketRun ? observedHeadSha(ticketRun.authorizedCwd) : undefined
                       const delivered = await workflowDelivery.deliver({
-                        runtime: effectiveAction.type,
+                        runtime: engine,
                         reviewer_runtime: reviewerRuntimeId,
                         result: cycleLimitBlockedResult({code: ticketCode, summary: verification.summary}),
                         review: {status: 'accepted', depth: 'result', summary: HOST_SYNTHETIC_REVIEW_SUMMARY},
                         ...(observed ? {observed: {head_sha: observed}} : {}),
-                        ...deliveryUsage(effectiveAction.type, 'model' in effectiveAction ? effectiveAction.model : undefined,
+                        ...deliveryUsage(engine, 'model' in effectiveAction ? effectiveAction.model : undefined,
                                          attemptCostUsd, raw.usageStdout ?? raw.stdout, attemptTokens, attemptCostComplete),
                       })
                       // The local cause stays the cycle limit; the record says what the server did with the block.
@@ -1931,12 +1952,12 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
               // exist — they are the read-only phases — and the field is simply absent.
               const observed = ticketRun ? observedHeadSha(ticketRun.authorizedCwd) : undefined
               const payload: AttemptDelivery = {
-                runtime: effectiveAction.type,
+                runtime: engine,
                 reviewer_runtime: reviewerRuntimeId,
                 result: structured,
                 review: payloadReview,
                 ...(observed ? {observed: {head_sha: observed}} : {}),
-                ...deliveryUsage(effectiveAction.type, 'model' in effectiveAction ? effectiveAction.model : undefined,
+                ...deliveryUsage(engine, 'model' in effectiveAction ? effectiveAction.model : undefined,
                                  attemptCostUsd, raw.usageStdout ?? raw.stdout, attemptTokens, attemptCostComplete),
               }
               const reviewAccepted = payload.review.status === 'accepted'
@@ -2116,7 +2137,8 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
       // CYAU-275 — a session stopped on the quota is a pause, not a failed attempt: the engine waits for the
       // reset (the claim gate reads it) and the attempt counted at the claim is given back, up to its cap.
       // The server is not told yet: the attempt closes as interrupted, like every undelivered failure.
-      const quotaResetAt = execution.result.status !== 'success' && effectiveAction.type !== 'shell'
+      // CYAU-288 — the quota pause is per Claude/Codex subscription; an ACP agent's provider limits are not read.
+      const quotaResetAt = execution.result.status !== 'success' && (effectiveAction.type === 'claude' || effectiveAction.type === 'codex')
         ? noteQuotaFailure(effectiveAction.type, execution.result.quotaLimit, opts.now)
         : null
       if (quotaResetAt) agentRuntimeReadiness.invalidate()

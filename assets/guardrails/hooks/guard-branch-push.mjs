@@ -33,9 +33,64 @@ const EXPANSION_SAFE_COMMANDS = new Set([
   'diff', 'mkdir', 'touch', 'which',
 ])
 
+// CYAU-309 — the session's GitHub token can merge and publish releases: only this check stands between it and
+// main. GitHub CLI is a closed list: open, list, read and comment a pull request, and read its checks. Merge,
+// release, review, `gh api` (reads included), `gh auth` and every other family are refused. The command name and
+// the verb must be literal; quoted arguments (`--title "…"`) stay allowed.
+const SAFE_GH = /^gh\s+(?:pr\s+(?:create|list|view|diff|checks|comment|status)|run\s+(?:list|view))(?=\s|$)/
+// Commands that never run another command named in their arguments: `git log --grep gh` or `cyi … -m gh` is
+// data, not a gh invocation. Any other command carrying the word `gh` (`nohup gh …`, `xargs gh …`) is one.
+const NON_LAUNCHING_COMMANDS = new Set([
+  ...EXPANSION_SAFE_COMMANDS, 'git', 'cyi', 'closeyourit', 'jq', 'cp', 'mv', 'rm', 'rmdir', 'tee', 'chmod', 'ln',
+])
+// Reading the token: its variable (also through `${!name}` indirection) or the process environment in /proc.
+const TOKEN_READ = /\$\{?!|\$\{?(?:GH|GITHUB)_(?:ENTERPRISE_)?TOKEN\b|(?:^|[\s'"=:<>(])\/proc(?:\/|\s|$|['")])|(?:^|[\s/'"])environ\b/
+// Leading assignments a gh read may carry: a writable cache, no pager, no prompt. Never GH_HOST, GH_REPO or a token.
+const GH_SAFE_ASSIGNMENTS = /^(?:(?:XDG_CACHE_HOME|GH_PAGER|PAGER|NO_COLOR|GH_PROMPT_DISABLED)=[^\s$`'"\\]*\s+)*/
+const GH_ALLOWED_HINT =
+  'con gh sono ammessi solo gh pr create|list|view|diff|checks|comment|status e gh run list|view. ' +
+  'Merge, rilasci, revisioni, gh api e gh auth passano solo dagli strumenti ufficiali di consegna e rilascio.'
+
+/**
+ * CYAU-309 — GitHub CLI, the token and the GitHub API. Every simple command that runs gh — by name, by path or
+ * behind any command that is not data-only — must be one of the SAFE_GH forms, written literally.
+ */
+function evaluateGitHub(command) {
+  if (TOKEN_READ.test(command) || TOKEN_READ.test(normalizeShell(command))) {
+    return {blocked: true, reason: 'guardrail github: leggere la chiave di GitHub (variabile, /proc o gh auth) non è consentito.'}
+  }
+  for (const simple of simpleCommands(command)) {
+    const words = tokenizeWords(simple)
+    let i = 0
+    while (i < words.length && (ASSIGNMENT.test(words[i]) || REDIRECTION.test(words[i]))) {
+      i += !ASSIGNMENT.test(words[i]) && BARE_REDIRECTION.test(words[i]) ? 2 : 1
+    }
+    if (i >= words.length) continue
+    const name = commandBase(words[i])
+    const normalized = normalizeShell(simple)
+    if (HTTP_CLIENT.test(normalized) && GITHUB_HOST.test(normalized)) {
+      return {blocked: true, reason: `guardrail github: chiamate dirette alle interfacce di GitHub non sono consentite; ${GH_ALLOWED_HINT}`}
+    }
+    const runsGh = name === 'gh' || (!NON_LAUNCHING_COMMANDS.has(name) && words.slice(i + 1).some((word) => commandBase(word) === 'gh'))
+    if (runsGh && !SAFE_GH.test(simple.trim().replace(GH_SAFE_ASSIGNMENTS, ''))) {
+      return {blocked: true, reason: `guardrail github: ${GH_ALLOWED_HINT}`}
+    }
+  }
+  return {blocked: false}
+}
+
+function commandBase(word) {
+  return word.slice(word.lastIndexOf('/') + 1)
+}
+// Direct calls to the GitHub API outside gh: the same lever as `gh api`.
+const HTTP_CLIENT = /(?:^|[\s/])(?:curl|wget|http|https|xh)(?:\s|$)/i
+const GITHUB_HOST = /github(?:usercontent)?\.com|\bghe\.io\b/i
+
 /** @param {unknown} command The proposed Bash command. @returns {{blocked: boolean, reason?: string}} */
 export function evaluate(command) {
   if (typeof command !== 'string') return {blocked: false}
+  const github = evaluateGitHub(command)
+  if (github.blocked) return github
   const segments = shellSegments(command).map((original) => ({original, normalized: normalizeShell(original)}))
   const gitLike = segments.filter(({normalized}) => IS_GIT_OR_PUSH.test(normalized))
   // Expansions and substitutions can build the launcher and the verb across several segments (`$g $p`):

@@ -9,6 +9,8 @@ import {openLog} from './logger'
 import {ErrorCodes} from '../errors/error-codes'
 import {runProcessProbe, type ProcessProbeOptions} from './process-probe'
 import {LOCAL_WORK_ENGINE} from './models'
+import {acpAgentProfile} from './acp-agents'
+import {type AcpAgentT} from './schema'
 
 // Common agent execution contract. It abstracts the PROVIDER (today the local claude/shell CLI via process,
 // tomorrow a provider via API or another CLI) behind three capabilities: availability check, start,
@@ -113,6 +115,7 @@ export class SpawnRuntime implements AgentRuntime {
     // here. The routing in the runner stays an optimization, not a security requirement.
     if (action.type === 'claude') return new ClaudeRuntime({spawn: this.spawn}).execute(name, action, ctx)
     if (action.type === 'codex') return new CodexRuntime({spawn: this.spawn}).execute(name, action, ctx)
+    if (action.type === 'acp') return new AcpRuntime({spawn: this.spawn}).execute(name, action, ctx)
     return executeWithCancel(name, action, ctx, this.spawn)
   }
 }
@@ -150,6 +153,7 @@ export class ClaudeRuntime implements AgentRuntime {
 
   execute(name: string, action: Action, ctx: RunContext): RuntimeExecution {
     if (action.type === 'codex') return new CodexRuntime({spawn: this.spawn}).execute(name, action, ctx)
+    if (action.type === 'acp') return new AcpRuntime({spawn: this.spawn}).execute(name, action, ctx)
     if (action.type !== 'claude') return executeWithCancel(name, action, ctx, this.spawn)
 
     // Every permission mode requires the hooks: the chosen mode cannot disable the policy.
@@ -201,6 +205,7 @@ export class CodexRuntime implements AgentRuntime {
 
   execute(name: string, action: Action, ctx: RunContext): RuntimeExecution {
     if (action.type === 'claude') return new ClaudeRuntime({spawn: this.spawn}).execute(name, action, ctx)
+    if (action.type === 'acp') return new AcpRuntime({spawn: this.spawn}).execute(name, action, ctx)
     if (action.type === 'codex') {
       const guardrailsOk = ctx.guardrailsInstalled ?? (action.skill ? this.skillGuardrailsInstalled : this.guardrailsInstalled)
       if (!guardrailsOk()) return {result: Promise.resolve(rejectGuardrails(name, action, ctx)), cancel: () => undefined}
@@ -209,9 +214,56 @@ export class CodexRuntime implements AgentRuntime {
   }
 }
 
+export interface AcpRuntimeOptions {
+  /** Injectable spawn (default `node:child_process.spawn`); also used by the health probe. */
+  spawn?: SpawnFn
+  /** The guardrail hooks judge every permission request: they must be installed and intact. */
+  guardrailsInstalled?: () => boolean
+  /** The agent whose CLI the health probe asks for (default OpenCode, the only profile today). */
+  agent?: AcpAgentT
+  probe?: Omit<ProcessProbeOptions, 'spawn'>
+}
+
+/**
+ * CYAU-288 — provider of **acp** actions: an agent that speaks the Agent Client Protocol, run inside the Codex sandbox
+ * (`codex sandbox -- <agent> acp`). Like the other two it refuses to start without the guardrails (C412): here the
+ * Claude hooks are the judges of every permission request the agent sends. The dialogue, the permission judgement
+ * and the outcome (the turn's stop reason, not the exit code) live in acp.ts and `runAction`; `cancel()` and an
+ * external signal cancel the turn and end the process (SIGTERM→SIGKILL).
+ */
+export class AcpRuntime implements AgentRuntime {
+  readonly id = 'acp'
+  private readonly spawn: SpawnFn
+  private readonly guardrailsInstalled: () => boolean
+  private readonly agent: AcpAgentT
+  private readonly probeOptions: Omit<ProcessProbeOptions, 'spawn'>
+
+  constructor(opts: AcpRuntimeOptions = {}) {
+    this.spawn = opts.spawn ?? (nodeSpawn as unknown as SpawnFn)
+    this.guardrailsInstalled = opts.guardrailsInstalled ?? (() => claudeGuardrailsInstalled(activeManagedGuardrailPaths()))
+    this.agent = opts.agent ?? 'opencode'
+    this.probeOptions = opts.probe ?? {}
+  }
+
+  healthCheck(): Promise<RuntimeHealth> {
+    return probeHealth(this.spawn, acpAgentProfile(this.agent).bin, ['--version'], this.probeOptions)
+  }
+
+  execute(name: string, action: Action, ctx: RunContext): RuntimeExecution {
+    if (action.type === 'claude') return new ClaudeRuntime({spawn: this.spawn}).execute(name, action, ctx)
+    if (action.type === 'codex') return new CodexRuntime({spawn: this.spawn}).execute(name, action, ctx)
+    if (action.type === 'acp') {
+      const guardrailsOk = ctx.guardrailsInstalled ?? this.guardrailsInstalled
+      if (!guardrailsOk()) return {result: Promise.resolve(rejectGuardrails(name, action, ctx)), cancel: () => undefined}
+    }
+
+    return executeWithCancel(name, action, ctx, this.spawn)
+  }
+}
+
 /** Outcome of an agent runtime probe for the diagnostics (`automator doctor`). */
 export interface RuntimeStatus {
-  id: string // 'claude' | 'codex'
+  id: string // 'claude' | 'codex' | 'opencode'
   required: boolean // claude is required, codex is optional (consistent with DEPS)
   available: boolean // the binary answers the `--version` probe (exit 0)
   detail?: string // problem when not available (exit code / message) — NEVER credentials
@@ -237,9 +289,17 @@ export const AGENT_RUNTIMES: AgentRuntimeSpec[] = [
   },
   {
     id: 'codex',
-    required: LOCAL_WORK_ENGINE === 'codex',
+    // CYAU-288 — OpenCode works inside the Codex sandbox: a machine working with it needs Codex too.
+    required: LOCAL_WORK_ENGINE === 'codex' || LOCAL_WORK_ENGINE === 'opencode',
     fix: "installa la CLI codex con 'automator setup --optional'",
     make: (spawn, probe) => new CodexRuntime({spawn, probe}),
+  },
+  {
+    // CYAU-288 — the agent of the protocol engine. Required only on a machine set to work with it.
+    id: 'opencode',
+    required: LOCAL_WORK_ENGINE === 'opencode',
+    fix: "installa la CLI opencode con 'automator setup --optional'",
+    make: (spawn, probe) => new AcpRuntime({spawn, probe, agent: 'opencode'}),
   },
 ]
 

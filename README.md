@@ -163,14 +163,25 @@ esegui `claude login` come l'utente del servizio; se dice che è **scaduto**, av
 quell'utente (o rifai `claude login`) per rinnovarlo. In alternativa il proprietario imposta la credenziale
 dell'organizzazione. Una review con l'accesso mancante o scaduto non parte e ne dice il motivo.
 
-**OpenCode** (CYAU-228) solo **rilegge**, mai lavora, e solo quando CloseYourIt lo sceglie come revisore della
+**OpenCode** (CYAU-228) **rilegge** quando CloseYourIt lo sceglie come revisore della
 macchina. Usa il modello OpenRouter scelto nella pagina Automator e la **chiave OpenRouter dell'organizzazione**
 (Agenti → Chiave OpenRouter, solo il proprietario): la macchina la scarica come la credenziale Claude, la tiene nel
-Secret Service e la passa **solo** alla rilettura di OpenCode. La rilettura gira nella sandbox di Codex: nessuno
+Secret Service e la passa **solo** a OpenCode. La rilettura gira nella sandbox di Codex: nessuno
 strumento, scrittura solo in una cartella temporanea, rete solo verso `openrouter.ai`, modifiche su stdin e mai
 negli argomenti. OpenCode non sa obbligare il formato della risposta: un testo che non è il report atteso fa
 fallire la rilettura. Si installa con `automator setup --optional` (`npm install -g opencode-ai`); senza OpenCode,
 modello o chiave, una macchina che rilegge con OpenCode non prende lavoro.
+
+OpenCode può anche **lavorare** i ticket (CYAU-288), con il motore `acp`: l'automator lo avvia con `opencode acp`
+dentro la sandbox di Codex e gli parla con l'Agent Client Protocol. Il motore si accende solo quando il server
+manda `work_engine: opencode` con il lavoro; per `setup` e `doctor` la macchina lo dichiara con
+`AUTOMATOR_WORK_ENGINE=opencode` (rende obbligatori OpenCode e Codex). Il modello è quello che il server nomina per il
+ticket, altrimenti `AUTOMATOR_OPENCODE_MODEL`; senza modello o senza chiave la sessione non parte. OpenCode è
+configurato per chiedere prima di ogni azione: un comando passa dalle regole dei comandi e dagli stessi hook di
+Claude, una modifica dal controllo della cartella del ticket; letture e ricerche passano, ogni altra richiesta (rete,
+sottoagenti, tipi sconosciuti, richieste illeggibili) si rifiuta, e si concede sempre una volta sola. Le decisioni
+finiscono nel log della lavorazione, i passi dell'agente nella conversazione del ticket. Il suo lavoro lo rilegge
+Claude (o OpenCode stesso con «lo stesso motore»).
 
 Durante `automator install --managed`, il token service account viene letto soltanto da `CLOSEYOURIT_TOKEN` e
 trasferito nel Secret Service Linux; la macchina si **auto-registra** presentando quel token
@@ -238,7 +249,9 @@ automator doctor --log-bundle CYAU-292 --project CYAU
 
 ### 4. Playbook
 
-Parti da `playbook.example.yml`. Ogni azione ha `schedule` + `type` (`claude`|`codex`|`shell`) + `run`.
+Parti da `playbook.example.yml`. Ogni azione ha `schedule` + `type` (`claude`|`codex`|`acp`|`shell`) + `run`.
+Un'azione `acp` indica anche `agent` (oggi solo `opencode`), accetta `sandbox` `read-only`/`workspace-write` come
+Codex e richiede sempre `containment: strong`.
 La `cwd` di un playbook locale deve essere relativa, senza `..`, e risolvere alla root di un repository/worktree Git:
 
 ```yaml
@@ -406,6 +419,16 @@ sudo visudo -f /etc/sudoers.d/closeyourit-automator-postgres
 Ogni comando supporta `--json`.
 
 ## Sicurezza
+
+- Per commenti e rapporti della sessione usa testo diretto. Per file usa la consegna controllata del bundle, che verifica e invia la stessa copia.
+
+- GitHub CLI è un elenco chiuso, nella sessione Claude, nella policy condivisa e (per divieti) in Codex: restano
+  `gh pr create|list|view|diff|checks|comment|status` e `gh run list|view`. Merge, rilasci, revisioni, `gh api`
+  (anche in lettura), `gh auth`, le chiamate HTTP a GitHub e la lettura della chiave (`$GH_TOKEN`, `/proc/…/environ`)
+  sono rifiutati; unione e rilascio passano solo dagli script del bundle skill. Nella sessione Claude anche comandi e
+  prefissi sono un elenco chiuso (`block-indirect-exec.mjs`): un nome non elencato è rifiutato con l'elenco di
+  ciò che è ammesso, e i test si lanciano col gate del bundle. La protezione di `main` su GitHub non è verificata
+  da questi controlli: resta da confermare sul repository.
 
 ### Controlli Git dopo una sessione
 

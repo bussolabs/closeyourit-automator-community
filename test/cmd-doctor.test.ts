@@ -134,6 +134,18 @@ describe('doctor — revisione incrociata (CYAU-66)', () => {
     expect(stdout).not.toContain('Revisione incrociata non disponibile')
   })
 
+  // CYAU-288 — OpenCode is in the runtime list too, but the cross review is between Claude and Codex.
+  it('a missing optional OpenCode does not make the cross review unavailable', async () => {
+    probes.probeRuntimes.mockResolvedValue([claudeAvailable, codexAvailable,
+      {id: 'opencode', required: false, available: false, detail: 'spawn opencode ENOENT', fix: "installa la CLI opencode con 'automator setup --optional'"}])
+
+    const {result, stdout} = await runCaptured(Doctor, [])
+
+    expect((result as DoctorResult).crossReviewAvailable).toBe(true)
+    expect(stdout).toContain('opencode')
+    expect(stdout).not.toContain('Revisione incrociata non disponibile')
+  })
+
   it('without codex warns that cross review is impossible and points to same-engine review, without failing', async () => {
     probes.probeRuntimes.mockResolvedValue([claudeAvailable, codexMissing])
 

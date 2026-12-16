@@ -1,6 +1,6 @@
 import * as os from 'node:os'
 import {describe, expect, it} from 'vitest'
-import {liveEventsFromClaude} from '../src/lib/live-events'
+import {createAcpLiveMapper, liveEventsFromClaude} from '../src/lib/live-events'
 
 const CWD = '/work/tickets/CYRA-1'
 
@@ -158,5 +158,59 @@ describe('liveEventsFromClaude', () => {
   it('ignores events it does not know', () => {
     expect(liveEventsFromClaude({type: 'system', subtype: 'init', cwd: CWD}, {cwd: CWD, includeCode: true})).toEqual([])
     expect(liveEventsFromClaude({type: 'user', tool_use_result: 'Error: file not found'}, {cwd: CWD, includeCode: true})).toEqual([])
+  })
+})
+
+// CYAU-288 — the steps of an ACP agent, from its `session/update` messages.
+describe('createAcpLiveMapper', () => {
+  const options = {cwd: CWD, includeCode: true}
+
+  it('narrates a command once, when its input is known, even over several updates', () => {
+    const live = createAcpLiveMapper()
+    expect(live({sessionUpdate: 'tool_call', toolCallId: 'c1', kind: 'execute', status: 'pending'}, options)).toEqual([])
+    expect(live({sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'in_progress', rawInput: {command: `pnpm test ${CWD}/test`}}, options))
+      .toEqual([{kind: 'command', command: 'pnpm test test'}])
+    expect(live({sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed'}, options)).toEqual([])
+  })
+
+  it('narrates reads and searches; paths outside the ticket folder are dropped', () => {
+    const live = createAcpLiveMapper()
+    expect(live({sessionUpdate: 'tool_call', toolCallId: 'r1', kind: 'read', rawInput: {filePath: `${CWD}/app/models/ticket.rb`}}, options))
+      .toEqual([{kind: 'file_read', path: 'app/models/ticket.rb'}])
+    expect(live({sessionUpdate: 'tool_call', toolCallId: 'r2', kind: 'read', locations: [{path: '/etc/passwd'}]}, options)).toEqual([])
+    expect(live({sessionUpdate: 'tool_call', toolCallId: 's1', kind: 'search', rawInput: {pattern: 'has_many'}}, options))
+      .toEqual([{kind: 'search', pattern: 'has_many'}])
+  })
+
+  it('a completed edit with a diff becomes a file change', () => {
+    const live = createAcpLiveMapper()
+    const events = live({
+      sessionUpdate: 'tool_call_update', toolCallId: 'e1', kind: 'edit', status: 'completed',
+      content: [{type: 'diff', path: `${CWD}/app/models/ticket.rb`,
+                 oldText: 'class Ticket\n  belongs_to :project\nend\n',
+                 newText: 'class Ticket\n  belongs_to :project\n  has_many :comments\nend\n'}],
+    }, options)
+    expect(events).toEqual([{
+      kind: 'file_change', path: 'app/models/ticket.rb', created: false, added: 1, removed: 0,
+      hunks: [{oldStart: 2, oldLines: 0, newStart: 3, newLines: 1, lines: ['+  has_many :comments']}],
+    }])
+  })
+
+  it('a new file is a creation; without the code view only the counts leave', () => {
+    const live = createAcpLiveMapper()
+    const events = live({
+      sessionUpdate: 'tool_call_update', toolCallId: 'w1', kind: 'edit', status: 'completed',
+      content: [{type: 'diff', path: `${CWD}/README.md`, oldText: null, newText: '# Title\nBody\n'}],
+    }, {cwd: CWD, includeCode: false})
+    expect(events).toEqual([{
+      kind: 'file_change', path: 'README.md', created: true, added: 2, removed: 0,
+      hunks: [{oldStart: 0, oldLines: 0, newStart: 1, newLines: 2, lines: []}],
+    }])
+  })
+
+  it('ignores the agent text and unknown updates', () => {
+    const live = createAcpLiveMapper()
+    expect(live({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: 'hi'}}, options)).toEqual([])
+    expect(live({sessionUpdate: 'plan', entries: []}, options)).toEqual([])
   })
 })

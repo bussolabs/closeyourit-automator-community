@@ -72,6 +72,8 @@ describe('choosing the arbiter (CYAU-336)', () => {
   it('picks the engine that is neither the implementer nor the reviewer', () => {
     expect(chooseArbiter('claude', 'codex')).toBe('opencode')
     expect(chooseArbiter('claude', 'opencode')).toBe('codex')
+    expect(chooseArbiter('opencode', 'claude')).toBe('codex')
+    expect(chooseArbiter('opencode', 'codex')).toBe('claude')
   })
 
   it('prefers the engine the server declared for support, when it is a third one', () => {

@@ -501,6 +501,12 @@ function composeQueueSkillAction(
   if (workEngine === 'codex') {
     return {...base, type: 'codex', skill, sandbox: profile.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only'}
   }
+  // CYAU-288 — a machine set to work with OpenCode runs the same skill through the agent protocol engine, in the
+  // Codex sandbox, with every action judged by the same guardrails.
+  if (workEngine === 'opencode') {
+    return {...base, type: 'acp', agent: 'opencode', skill,
+            sandbox: profile.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only'}
+  }
   return {
     ...base,
     type: 'claude',

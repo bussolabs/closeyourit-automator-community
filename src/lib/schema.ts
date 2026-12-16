@@ -130,7 +130,29 @@ const CodexAction = z
   })
   .strict()
 
-export const ActionSchema = z.discriminatedUnion('type', [ClaudeAction, ShellAction, CodexAction])
+/**
+ * CYAU-288 — the agents the protocol engine can drive. A closed list: each one has a profile (acp-agents.ts) that
+ * says how it starts, which key it gets and how it asks for permission.
+ */
+export const AcpAgent = z.enum(['opencode'])
+
+/**
+ * CYAU-288 — an agent driven over the Agent Client Protocol (structured messages on its stdin/stdout). Same shape as
+ * the Codex action: the agent has no sandbox of its own, so it runs inside the Codex one, with the same two modes.
+ */
+const AcpAction = z
+  .object({
+    ...baseShape,
+    type: z.literal('acp'),
+    agent: AcpAgent,
+    run: z.string().min(1),
+    sandbox: SandboxMode.default('read-only'),
+    model: z.string().min(1).optional(),
+    skill: SkillInvocation.optional(),
+  })
+  .strict()
+
+export const ActionSchema = z.discriminatedUnion('type', [ClaudeAction, ShellAction, CodexAction, AcpAction])
 
 export const PlaybookSchema = z
   .object({
@@ -153,15 +175,16 @@ export const PlaybookSchema = z
         context.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['actions', name, 'type'],
-          message: 'un’azione ticket deve usare un runtime agente (claude o codex) per ricevere la Guidance',
+          message: 'un’azione ticket deve usare un runtime agente (claude, codex o acp) per ricevere la Guidance',
         })
       }
       const skillAction = action.type === 'claude' && action.skill !== undefined
-      if ((action.ticket || skillAction) && action.containment !== 'strong') {
+      // CYAU-288 — an ACP agent always runs in strong containment, whatever it is asked to do.
+      if ((action.ticket || skillAction || action.type === 'acp') && action.containment !== 'strong') {
         context.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['actions', name, 'containment'],
-          message: 'containment strong è obbligatorio per azioni ticket e skill',
+          message: 'containment strong è obbligatorio per azioni ticket, skill e acp',
         })
       }
     }
@@ -176,5 +199,8 @@ export type TicketTargetT = z.infer<typeof TicketTarget>
 export type ClaudeActionT = Extract<Action, {type: 'claude'}>
 /** `codex` branch of the union (carries sandbox/model): used by the CodexRuntime provider. */
 export type CodexActionT = Extract<Action, {type: 'codex'}>
+/** `acp` branch of the union (carries agent/sandbox/model): used by the AcpRuntime provider. */
+export type AcpActionT = Extract<Action, {type: 'acp'}>
+export type AcpAgentT = z.infer<typeof AcpAgent>
 export type Playbook = z.infer<typeof PlaybookSchema>
 export type EnvSpecT = z.infer<typeof EnvSpec>

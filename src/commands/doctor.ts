@@ -25,6 +25,7 @@ import {readLastHang, type HangReport} from '../lib/hang-watchdog'
 import {loadSecrets, type Secrets} from '../lib/config'
 import {machineRepositoryProtection, type Protection, type ProtectionReport} from '../lib/repo-protection'
 import {postgresReport, type PostgresReport} from '../lib/postgres-readiness'
+import {LOCAL_WORK_ENGINE, OPENCODE_WORK_MODEL} from '../lib/models'
 
 export default class Doctor extends BaseCommand {
   static description = 'Verifica CLI e runtime agente (claude/codex) prima di avviare il servizio'
@@ -56,7 +57,8 @@ export default class Doctor extends BaseCommand {
     // queue, where WITHOUT the reviewer runtime every delivery is rejected and the run is wasted. The warning
     // here is the "doctor checks BOTH runtimes" part with an operational meaning, without imposing Codex as a
     // gate (it would break the playbook path): it stays a warning, not an error.
-    const crossReviewAvailable = runtimes.every((r) => r.available)
+    // CYAU-288 — OpenCode is in the list too, but the cross review is between Claude and Codex.
+    const crossReviewAvailable = runtimes.filter((r) => r.id === 'claude' || r.id === 'codex').every((r) => r.available)
     // CYAU-206 — `--version` and `codex login status` say the CLI is there, not that the model answers: on
     // 23/09 they said "Logged in" with the login revoked. The real probe starts only if both CLIs are there.
     const liveProbe: RuntimeReadiness | undefined = crossReviewAvailable
@@ -134,12 +136,20 @@ export default class Doctor extends BaseCommand {
         }
       }
       // CYAU-228 — OpenCode reviews with the organization's OpenRouter key and nothing else: say whether it is here.
+      // CYAU-288 — on a machine set to work with OpenCode the same key is what lets it work.
+      const opencodeWorks = LOCAL_WORK_ENGINE === 'opencode'
       if (deps.find((dep) => dep.name === 'opencode')?.present) {
         this.log('')
         this.log(orgOpenrouterKey()
-          ? 'OpenCode can review: the organization OpenRouter key is on this machine.'
-          : '⚠ OpenCode is installed but the organization OpenRouter key is not on this machine, so OpenCode reviews '
-            + 'will be unavailable. The owner sets it in CloseYourIt → Agents → OpenRouter key.')
+          ? `OpenCode can ${opencodeWorks ? 'work and ' : ''}review: the organization OpenRouter key is on this machine.`
+          : `⚠ OpenCode is installed but the organization OpenRouter key is not on this machine, so OpenCode `
+            + `${opencodeWorks ? 'cannot work and its reviews' : 'reviews'} will be unavailable. `
+            + 'The owner sets it in CloseYourIt → Agents → OpenRouter key.')
+      }
+      if (opencodeWorks && !OPENCODE_WORK_MODEL) {
+        this.log('')
+        this.log('OpenCode works with the model the server names for each ticket; set AUTOMATOR_OPENCODE_MODEL in the '
+          + 'service environment for tickets that arrive without one, otherwise those sessions do not start.')
       }
       const privateServerLine = privateServerMessage(privateServer)
       if (privateServerLine) {

@@ -669,13 +669,22 @@ describe('runtime-independent command policy (CYAU-25, Scenario 1)', () => {
 })
 
 describe('probeRuntimes · doctor probes both runtimes (CYAU-5, Scenario 1)', () => {
-  it('probes claude and codex with a non-destructive probe (--version), without touching credentials', async () => {
-    const {spawn, calls} = makeSpawn([{code: 0}, {code: 0}])
+  it('probes claude, codex and opencode with a non-destructive probe (--version), without touching credentials', async () => {
+    const {spawn, calls} = makeSpawn([{code: 0}, {code: 0}, {code: 0}])
     const statuses = await probeRuntimes(spawn)
-    expect(statuses.map((s) => s.id)).toEqual(['claude', 'codex'])
-    expect(calls).toHaveLength(2)
+    expect(statuses.map((s) => s.id)).toEqual(['claude', 'codex', 'opencode'])
+    expect(calls).toHaveLength(3)
     expect(calls[0]).toMatchObject({cmd: 'claude', args: ['--version']})
     expect(calls[1]).toMatchObject({cmd: 'codex', args: ['--version']})
+    expect(calls[2]).toMatchObject({cmd: 'opencode', args: ['--version']})
+  })
+
+  // CYAU-288 — Scenario 6: a machine without OpenCode is told so, with the fix; optional unless it works with it.
+  it('a missing opencode → not available, optional on a Claude machine, with the setup fix', async () => {
+    const {spawn} = makeSpawn([{code: 0}, {code: 0}, {errorEvent: true}])
+    const [, , opencode] = await probeRuntimes(spawn)
+    expect(opencode).toMatchObject({id: 'opencode', available: false, required: false})
+    expect(opencode.fix).toContain('automator setup')
   })
 
   it('reachable runtime (exit 0) → available true, no problem nor fix', async () => {
@@ -738,7 +747,7 @@ describe('probeRuntimes · doctor probes both runtimes (CYAU-5, Scenario 1)', ()
       signals.push({pid, signal})
     }
 
-    const pending = probeRuntimes(spawn, AGENT_RUNTIMES, {timeoutMs: 20, killGraceMs: 10, kill})
+    const pending = probeRuntimes(spawn, AGENT_RUNTIMES.slice(0, 2), {timeoutMs: 20, killGraceMs: 10, kill})
     await vi.advanceTimersByTimeAsync(20)
     expect(signals).toContainEqual({pid: -100, signal: 'SIGTERM'})
     await vi.advanceTimersByTimeAsync(10)
@@ -768,7 +777,7 @@ describe('probeRuntimes · doctor probes both runtimes (CYAU-5, Scenario 1)', ()
       kill: () => true,
     })
 
-    const pending = probeRuntimes(spawn, AGENT_RUNTIMES, {timeoutMs: 5, killGraceMs: 5, kill: () => undefined})
+    const pending = probeRuntimes(spawn, AGENT_RUNTIMES.slice(0, 2), {timeoutMs: 5, killGraceMs: 5, kill: () => undefined})
     await vi.advanceTimersByTimeAsync(5)
     await vi.advanceTimersByTimeAsync(5)
     const result = await pending

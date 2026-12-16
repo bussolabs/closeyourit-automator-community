@@ -176,6 +176,114 @@ function toolUseEvent(item: Record<string, unknown>, options: LiveEventOptions):
 }
 
 /**
+ * CYAU-288 — the change between two versions of a file as one hunk: the common head and tail are left out, the
+ * middle is what was removed and added. Coarser than a real diff when a file changes in several places, but the
+ * counts and the place stay right for one change, which is what one tool call usually makes.
+ */
+function textChange(oldText: string, newText: string): LiveHunk {
+  const split = (text: string): string[] => {
+    const lines = text.split('\n')
+    if (lines.at(-1) === '') lines.pop()
+    return lines
+  }
+
+  const before = split(oldText)
+  const after = split(newText)
+  let head = 0
+  while (head < before.length && head < after.length && before[head] === after[head]) head += 1
+  let tail = 0
+  while (tail < before.length - head && tail < after.length - head &&
+    before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail += 1
+  const removed = before.slice(head, before.length - tail)
+  const added = after.slice(head, after.length - tail)
+  return {
+    oldStart: removed.length > 0 ? head + 1 : head,
+    oldLines: removed.length,
+    newStart: added.length > 0 ? head + 1 : head,
+    newLines: added.length,
+    lines: [...removed.map((line) => `-${line}`), ...added.map((line) => `+${line}`)],
+  }
+}
+
+function acpToolEvent(tool: {kind?: string; rawInput: Record<string, unknown>; locations: string[]}, options: LiveEventOptions): LiveEvent | undefined {
+  const input = tool.rawInput
+  const file = relativePath(input.filePath ?? input.file_path ?? input.path ?? tool.locations[0], options.cwd)
+  switch (tool.kind) {
+    case 'read': {
+      return file ? {kind: 'file_read', path: file} : undefined
+    }
+
+    case 'search': {
+      return typeof input.pattern === 'string' ? {kind: 'search', pattern: safeText(input.pattern, options.cwd)} : undefined
+    }
+
+    case 'execute': {
+      return typeof input.command === 'string'
+        ? {kind: 'command', command: safeText(options.includeCode ? input.command : commandWithoutCode(input.command), options.cwd)}
+        : undefined
+    }
+
+    default: {
+      return undefined
+    }
+  }
+}
+
+function acpFileChanges(content: unknown, options: LiveEventOptions): LiveEvent[] {
+  if (!Array.isArray(content)) return []
+  const changes: LiveEvent[] = []
+  for (const item of content) {
+    if (!isRecord(item) || item.type !== 'diff' || typeof item.newText !== 'string') continue
+    const created = typeof item.oldText !== 'string'
+    const hunk = textChange(created ? '' : item.oldText as string, item.newText)
+    const change = fileChange({
+      filePath: item.path,
+      type: created ? 'create' : 'update',
+      ...(created ? {content: item.newText} : {structuredPatch: [hunk]}),
+    }, options)
+    if (change) changes.push(change)
+  }
+
+  return changes
+}
+
+/**
+ * CYAU-288 — the live events carried by the `session/update` messages of an ACP agent: a read, a search or a command
+ * when the tool call first shows what it acts on (its kind and input may arrive over several updates), a file change
+ * when a call completes with a diff. Stateful per session, so a call is narrated once.
+ */
+export function createAcpLiveMapper(): (update: Record<string, unknown>, options: LiveEventOptions) => LiveEvent[] {
+  const tools = new Map<string, {kind?: string; rawInput: Record<string, unknown>; locations: string[]; told: boolean}>()
+  return (update, options) => {
+    if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return []
+    const id = typeof update.toolCallId === 'string' ? update.toolCallId : undefined
+    if (!id) return []
+    const known = tools.get(id) ?? {rawInput: {}, locations: [], told: false}
+    const locations = Array.isArray(update.locations)
+      ? update.locations.flatMap((location) => (isRecord(location) && typeof location.path === 'string' ? [location.path] : []))
+      : []
+    const tool = {
+      kind: typeof update.kind === 'string' ? update.kind : known.kind,
+      rawInput: {...known.rawInput, ...(isRecord(update.rawInput) ? update.rawInput : {})},
+      locations: [...known.locations, ...locations],
+      told: known.told,
+    }
+    tools.set(id, tool)
+    const events: LiveEvent[] = []
+    if (!tool.told) {
+      const event = withText(acpToolEvent(tool, options))
+      if (event) {
+        tool.told = true
+        events.push(event)
+      }
+    }
+
+    if (update.status === 'completed') events.push(...acpFileChanges(update.content, options))
+    return events
+  }
+}
+
+/**
  * The live events carried by one stream-json event. File changes come from the tool RESULT (the change was
  * applied); reads, searches and commands from the tool CALL. Unknown shapes produce nothing.
  */

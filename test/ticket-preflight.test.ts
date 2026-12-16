@@ -574,6 +574,41 @@ describe('buildTicketPreflight — wiring operativo daemon/tick', () => {
     expect(result.action).not.toHaveProperty('model')
   })
 
+  // CYAU-288 — a machine set to work with OpenCode: same skill and worktree, through the agent protocol engine.
+  it('queue-driven on a machine set to OpenCode runs the phase skill as an acp action', async () => {
+    const lease = {renewEveryMs: 1000, renew: vi.fn(async () => true), release: vi.fn(async () => undefined)}
+    const ticketCycle = fakeTicketCycle('/managed/worktrees/CYAU/CYAU-34')
+    ticketCycle.prepare.mockImplementation(async ({runId}: {runId: string}) => ({
+      runId, authorizedCwd: '/managed/worktrees/CYAU/CYAU-34', branch: 'ticket/CYAU-34',
+      beforeRuntime: vi.fn(async () => undefined), afterRuntime: vi.fn(async () => undefined), block: vi.fn(async () => undefined),
+    }))
+    const preflight = buildTicketPreflight({
+      probe: probe(), guidance, now: () => instant,
+      queue: {getTicketQueue: vi.fn(async () => ({outcome: 'candidate' as const, candidate: queueCandidate}))},
+      authorizeCwd: () => '/repo', attestRepository: () => true,
+      lease: {acquire: vi.fn(async () => ({
+        outcome: 'acquired' as const, runId: 'run-1', lease, attemptId: 'attempt-1',
+        deliverAttempt: vi.fn(async () => true), ...hostFirstLease('autopilot'), workEngine: 'opencode' as const,
+        workModel: 'moonshotai/kimi-k2',
+      }))},
+      ticketCycle,
+      reserveLimits: async (policy, snapshot, cost) =>
+        ({decision: evaluateLimits(policy, {...snapshot, pending_runs: 1, pending_cost: cost}, 'dispatch'), usage: null}),
+      skills: {pluginDir: presentPluginDir, enabled: true},
+      attestConfinement: () => ({attested: true}),
+    })
+
+    const result = await preflight('worker', claudeAction, queueContext)
+
+    expect(result).toMatchObject({outcome: 'admit', state: 'ready'})
+    expect(result.action).toMatchObject({
+      type: 'acp', agent: 'opencode', sandbox: 'workspace-write', model: 'moonshotai/kimi-k2',
+      cwd: '/managed/worktrees/CYAU/CYAU-34',
+      skill: {command: '/closeyourit-skills:autopilot', args: 'CYAU-34', plugin_dir: resolvedPluginDir},
+    })
+    expect(ticketCycle.prepare).toHaveBeenCalledWith(expect.objectContaining({runtime: 'opencode'}))
+  })
+
   // CYRA-1133 — the council's model reaches the action.
   it('queue-driven passes the model the council chose to the session', async () => {
     const lease = {renewEveryMs: 1000, renew: vi.fn(async () => true), release: vi.fn(async () => undefined)}

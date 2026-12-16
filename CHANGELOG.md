@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.74.0] - 2026-12-16
+
+### Added
+
+- **Playbook**: il nuovo motore ACP supporta OpenCode in ambiente isolato. Richiede un modello esplicito. Le macchine continuano a usare il motore già configurato.
+
+### Security
+
+- **Commenti e rapporti**: i controlli rifiutano i corpi delle richieste letti da file nella sessione. La consegna può inviare la copia verificata della bozza.
+
+- **Revisioni e rilasci**: le sessioni possono aprire e leggere proposte su GitHub. I comandi per unirle o pubblicare versioni restano riservati alle procedure di rilascio.
+
 ## [0.73.5] - 2026-12-15
 
 ### Changed

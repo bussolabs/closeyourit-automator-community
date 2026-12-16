@@ -107,14 +107,11 @@ function buildCodexSkillArgv(
   cwd: string | undefined,
   options: CodexArgvOptions,
 ): string[] {
-  const step = skillStep(skill.command)
   const gitRoots = action.sandbox === 'workspace-write' ? ticketGitWritableRoots(cwd) : []
   const filesystem = ['":root"="read"', `":workspace_roots"="${action.sandbox === 'workspace-write' ? 'write' : 'read'}"`, ...gitRoots.map((root) => `${JSON.stringify(root)}="write"`),
     ...hiddenSocketPaths(options.resolvePath).map((socket) => `${JSON.stringify(socket)}="none"`)]
     .join(', ')
-  const invocation = `Use $${step} at ${skill.plugin_dir}/skills/${step}/SKILL.md${skill.args ? ` with this input: ${skill.args}` : ''}`
-  const retryFindings = extractRetryFindings(action.run)
-  const prompt = retryFindings ? `${invocation}\n\n${retryFindings}` : invocation
+  const prompt = skillPrompt(skill, action.run)
   const domains = sandboxAllowedDomains().map((domain) => `${JSON.stringify(domain)}="allow"`).join(', ')
   const conversation = options.lastMessageFile ? options.conversation : undefined
   const resume = conversation?.mode === 'resume' && isConversationId(conversation.id) ? conversation : undefined
@@ -150,6 +147,18 @@ function buildCodexSkillArgv(
   ]
 }
 
+/**
+ * The instruction of a phase skill for an engine without the Claude plugin loader: where the skill file is, its input,
+ * and the trusted preamble (approved plan, retry findings) the runner put in front of `run`. CYAU-288 — the agent
+ * protocol engine sends the same one.
+ */
+export function skillPrompt(skill: {command: string; args?: string; plugin_dir: string}, run: string): string {
+  const step = skillStep(skill.command)
+  const invocation = `Use $${step} at ${skill.plugin_dir}/skills/${step}/SKILL.md${skill.args ? ` with this input: ${skill.args}` : ''}`
+  const retryFindings = extractRetryFindings(run)
+  return retryFindings ? `${invocation}\n\n${retryFindings}` : invocation
+}
+
 export interface CodexArgvOptions {
   /**
    * CYAU-285 — the conversation of a phase skill session. Codex does not take a name from outside: a new
@@ -175,7 +184,7 @@ function realPathOrSame(target: string): string {
  * socket exists (a host with Docker), naming it through the link made the sandbox fail before the session started:
  * every Codex phase session on the Raspberry hosts died in half a second (seen on AAC-13).
  */
-function hiddenSocketPaths(resolvePath: (path: string) => string = realPathOrSame): string[] {
+export function hiddenSocketPaths(resolvePath: (path: string) => string = realPathOrSame): string[] {
   return [...new Set(ESCAPE_SOCKET_PATHS.map((socket) => resolvePath(socket)))]
 }
 
@@ -205,7 +214,7 @@ export function readCodexEvent(event: Record<string, unknown>): CodexEventSummar
  * not the config, not the hooks. Measured on Ubuntu 24.04: without them `commit.sh` fails on a read-only index.
  * Created beforehand, so a first commit or push finds them. Not a linked worktree → no session.
  */
-function ticketGitWritableRoots(cwd: string | undefined): string[] {
+export function ticketGitWritableRoots(cwd: string | undefined): string[] {
   if (!cwd) throw new Error('a Codex write phase needs the ticket worktree as cwd')
   // CYAU-323 — the directories the host decided, never the ones the folder's `.git` file names: an earlier session
   // could have pointed it anywhere, and this list becomes the next session's write permission.

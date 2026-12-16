@@ -23,4 +23,9 @@ describe('local work engine', () => {
   it('is Codex when the machine says so', () => {
     expect(workEngineFrom(' codex ')).toBe('codex')
   })
+
+  // CYAU-288 — OpenCode, through the agent protocol engine.
+  it('is OpenCode when the machine says so', () => {
+    expect(workEngineFrom('opencode')).toBe('opencode')
+  })
 })

@@ -5,11 +5,17 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import {StringDecoder} from 'node:string_decoder'
-import {type Action} from './schema'
+import {type AcpActionT, type AcpAgentT, type Action} from './schema'
 import {buildClaudeArgv, type ClaudeArgvOptions, CLAUDE_BIN} from './claude'
 import {createClaudeStreamReader} from './claude-stream'
 import {detectQuotaLimit, type QuotaLimit, type QuotaRuntime} from './agent-quota'
 import {buildCodexArgv, type CodexArgvOptions, CODEX_BIN, readCodexEvent} from './codex'
+import {acpAgentProfile} from './acp-agents'
+import {
+  acpGuardrailHooks, type AcpAgentCommand, type AcpArgvOptions, type AcpDialogue, type AcpHookRunner, type AcpOutcome,
+  acpPrompt, buildAcpArgv, createAcpDialogue, ensureAcpStateDirs, judgeToolRequest,
+} from './acp'
+import {resolveReviewerRuntime} from './review-execution'
 import {type AgentConversation} from './agent-conversation'
 import {gitAdminDirectory} from './busy-marker'
 import {codexSessionUsage} from './session-cost'
@@ -119,6 +125,8 @@ export interface RunResult {
 export interface ChildLike {
   pid?: number
   stdin?: {
+    /** CYAU-288 — an ACP agent is talked to on its stdin while it runs. */
+    write?(data: string): boolean
     end(data?: string, callback?: (error?: Error | null) => void): void
     on?(event: 'error', cb: (err: Error) => void): void
   } | null
@@ -189,6 +197,13 @@ export interface RunContext {
    * goes on. Like `onStreamEvent` it informs and cannot fail the session.
    */
   onConversationStarted?: (id: string) => void
+  /**
+   * CYAU-288 — resolves the ACP agent's binary before confinement (default: the trusted resolution the OpenCode review
+   * uses, never a binary inside the ticket folder). Injectable for tests.
+   */
+  resolveAcpAgent?: (agent: AcpAgentT, cwd: string) => Promise<AcpAgentCommand>
+  /** CYAU-288 — runs one guardrail hook on a permission request (default: `sh -c`, exit 0 allows). For tests. */
+  runGuardrailHook?: AcpHookRunner
 }
 
 function quote(arg: string): string {
@@ -215,12 +230,13 @@ export function actionSecretEnv(
   // it needed it, it would need a dedicated capability.
   // Without this line the session falls back to the identity `cyi login` left on disk: that of a
   // person, with their permissions and their name in the tickets' audit.
-  if ((action.type === 'claude' || action.type === 'codex') && capabilities.cyiAuth) {
+  const agent = action.type === 'claude' || action.type === 'codex' || action.type === 'acp'
+  if (agent && capabilities.cyiAuth) {
     env[CYI_AUTH_ENV] = capabilities.cyiAuth
   }
   // CYAU-248: the ticket's one-hour GitHub token. gh refuses to start on an unreadable config dir and
   // `~/.config/gh` is denied to the sandbox (CYAU-242), so gh gets a dir of its own outside the home.
-  if ((action.type === 'claude' || action.type === 'codex') && capabilities.githubToken) {
+  if (agent && capabilities.githubToken) {
     env[GITHUB_TOKEN_ENV] = capabilities.githubToken
     env.GH_CONFIG_DIR = path.join(os.tmpdir(), 'closeyourit-automator-gh')
   }
@@ -241,7 +257,7 @@ export function buildCommand(
   playbookDir: string,
   guardrailsSettings: string = guardrailsSettingsPath(),
   authorizedCwd?: string,
-  options: ClaudeArgvOptions & CodexArgvOptions = {},
+  options: ClaudeArgvOptions & CodexArgvOptions & AcpArgvOptions = {},
 ): BuiltCommand {
   let cmd: string
   let args: string[]
@@ -253,6 +269,10 @@ export function buildCommand(
   } else if (action.type === 'codex') {
     cmd = CODEX_BIN
     args = buildCodexArgv(action, guardrailsSettings, cwd, options)
+  } else if (action.type === 'acp') {
+    // CYAU-288 — the agent has no sandbox of its own: Codex runs it confined, and the dialogue happens on its stdio.
+    cmd = CODEX_BIN
+    args = buildAcpArgv(action, acpAgentProfile(action.agent), cwd, options)
   } else {
     cmd = 'sh'
     args = ['-c', action.run]
@@ -441,6 +461,11 @@ function spawnCollect(
     logStreamEvents?: boolean
     quotaRuntime?: QuotaRuntime
     now?: Date
+    /**
+     * CYAU-288 — an ACP agent: its stdin is a pipe the dialogue writes to, its stdout goes to the dialogue (never to
+     * the captured stdout). Once the turn is over its stdin is closed; an agent still running after the grace is ended.
+     */
+    dialogue?: AcpDialogue
   } = {},
 ): Promise<SpawnOutcome> {
   return new Promise((resolve) => {
@@ -468,16 +493,19 @@ function spawnCollect(
     const killFn = options.kill ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig))
     const stdoutLogDecoder = new StringDecoder('utf8')
     const stderrLogDecoder = new StringDecoder('utf8')
+    const dialogue = options.dialogue
+    let turnOverTimer: ReturnType<typeof setTimeout> | undefined
     let child: ChildLike
     try {
       child = spawnFn(built.cmd, built.args, {
         cwd: built.cwd,
         env,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [dialogue ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         detached: options.containment ? false : platform !== 'win32',
         ...(built.argv0 ? {argv0: built.argv0} : {}),
       })
     } catch {
+      dialogue?.end()
       resolve({code: null, timedOut: false, stdout: '', stdoutTruncated: false, containmentFailed: false})
       return
     }
@@ -564,6 +592,8 @@ function spawnCollect(
     const terminate = (): void => {
       if (terminating) return
       terminating = true
+      // An ACP agent is asked to stop its turn first; the signals follow anyway.
+      dialogue?.cancel()
       void killGroup('SIGTERM')
       forceTimer = setTimeout(() => {
         forceTimer = undefined
@@ -582,8 +612,10 @@ function spawnCollect(
     const finish = (code: number | null): void => {
       if (settled) return
       streamReader?.end()
+      dialogue?.end()
       settled = true
       clearTimeout(timer)
+      if (turnOverTimer) clearTimeout(turnOverTimer)
       if (forceTimer) clearTimeout(forceTimer)
       if (drainTimer) clearTimeout(drainTimer)
       if (containmentPoll) clearTimeout(containmentPoll)
@@ -647,9 +679,31 @@ function spawnCollect(
       }
     }
     child.stdout?.on('data', (chunk) => {
-      streamReader?.push(chunk)
-      if (!streamEvents) capture(chunk, 'stdout')
+      if (dialogue) dialogue.push(chunk)
+      else {
+        streamReader?.push(chunk)
+        if (!streamEvents) capture(chunk, 'stdout')
+      }
     })
+    if (dialogue) {
+      const stdin = child.stdin
+      stdin?.on?.('error', () => undefined)
+      dialogue.start((line) => {
+        if (settled || !stdin?.write) throw new Error('agent input closed')
+        stdin.write(line)
+      })
+      void dialogue.done.then(() => {
+        if (settled || terminating) return
+        clearTimeout(timer)
+        try {
+          stdin?.end()
+        } catch {
+          // Already closed: the agent is exiting.
+        }
+        // The turn is over: an agent that does not exit on its own is ended, without counting as a timeout.
+        turnOverTimer = setTimeout(() => terminate(), KILL_GRACE_MS)
+      })
+    }
     child.stderr?.on('data', (chunk) => capture(chunk, 'stderr'))
     // After termination has started, close/error of the leader alone does not prove the process group is finished:
     // always wait for the SIGKILL escalation before resolving and, therefore, before any on_failure.
@@ -733,6 +787,34 @@ function codexResult(file: string, lastMessage: string | undefined, stdout: stri
   return {text: stdout, truncated: false}
 }
 
+/** CYAU-288 — what an ACP session needs before its agent starts. */
+interface AcpSession {
+  prompt: string
+  env: NodeJS.ProcessEnv
+  hooks: ReturnType<typeof acpGuardrailHooks>
+}
+
+/**
+ * CYAU-288 — fail-closed before the spawn: no named model, no key, or guardrail hooks that cannot judge a request mean
+ * no session. The agent's state folders are created, so the sandbox can open them for writing.
+ */
+function prepareAcpSession(action: AcpActionT, settingsPath: string, cwd: string): AcpSession {
+  const profile = acpAgentProfile(action.agent)
+  const model = profile.model(action)
+  if (!model) throw new Error(`${profile.id}: no model named for this session (server work_model or AUTOMATOR_OPENCODE_MODEL)`)
+  const credential = profile.credential()
+  if (!credential) throw new Error(`${profile.id}: the organization key is not on this machine`)
+  const hooks = acpGuardrailHooks(settingsPath, action, cwd)
+  ensureAcpStateDirs(profile)
+  return {prompt: acpPrompt(action), env: profile.env({model, credential}), hooks}
+}
+
+/** CYAU-288 — the agent binary through the same trusted resolution the OpenCode review uses (mise shims, no ticket folder). */
+async function resolveAcpAgentCommand(agent: AcpAgentT, cwd: string): Promise<AcpAgentCommand> {
+  const resolved = await resolveReviewerRuntime(agent, {forbiddenRoots: [cwd]})
+  return {command: resolved.command, prefix: resolved.prefix}
+}
+
 /** The Codex home the agent sessions run with: the one holding the managed rules, where their conversations stay. */
 export function agentCodexHome(managed: ReturnType<typeof activeManagedGuardrailPaths> = activeManagedGuardrailPaths()): string {
   return managed.codexRulesPath ? path.dirname(path.dirname(managed.codexRulesPath)) : codexHomeDir()
@@ -752,21 +834,28 @@ export async function runAction(name: string, action: Action, ctx: RunContext): 
   // Every Codex session uses events, even without a saved conversation. Preserve the final result separately.
   const codexConversation = action.type === 'codex'
   let lastMessageFile: string | undefined
+  let acpSession: AcpSession | undefined
   try {
     managedGuardrails = activeManagedGuardrailPaths()
     if (codexConversation) lastMessageFile = codexLastMessageFile(resolveActionCwd(action, ctx.playbookDir, ctx.authorizedCwd))
+    // CYAU-288 — the agent binary is resolved before confinement, outside the ticket folder.
+    const acpAgent = action.type === 'acp'
+      ? await (ctx.resolveAcpAgent ?? resolveAcpAgentCommand)(action.agent, resolveActionCwd(action, ctx.playbookDir, ctx.authorizedCwd))
+      : undefined
+    const settingsPath = managedGuardrails.settingsPath ?? guardrailsSettingsPath()
     built = buildCommand(
       action,
       ctx.playbookDir,
-      managedGuardrails.settingsPath ?? guardrailsSettingsPath(),
+      settingsPath,
       ctx.authorizedCwd,
-      {stream, conversation: ctx.conversation, ...(lastMessageFile ? {lastMessageFile} : {})},
+      {stream, conversation: ctx.conversation, ...(lastMessageFile ? {lastMessageFile} : {}), ...(acpAgent ? {agent: acpAgent} : {})},
     )
     built.cwd = ctx.authorizeCwd
       ? ctx.authorizeCwd(built.cwd)
       : authorizeActionCwd(action, ctx.playbookDir, ctx.authorizedCwd)
     const trustedPath = process.env.PATH
     built = resolveLaunchers(built, ctx.resolveExecutable ?? resolvePinnedExecutable, trustedPath)
+    if (action.type === 'acp') acpSession = prepareAcpSession(action, settingsPath, built.cwd)
   } catch (error) {
     const log = openLog(ctx.logDir, ctx.logName ?? name, ctx.now)
     const reason = error instanceof Error ? error.message : 'cwd o launcher non valido'
@@ -792,6 +881,8 @@ export async function runAction(name: string, action: Action, ctx: RunContext): 
   // removed and then materialized exclusively by the capability matrix of the current action.
   stripManagedSecretEnv(env)
   Object.assign(env, actionSecretEnv(action, ctx.secrets))
+  // CYAU-288 — the ACP agent's config and key, after the secret sanitization: only this session gets them.
+  if (acpSession) Object.assign(env, acpSession.env)
   // CYAU-167 — the run's data space. After the capabilities because it is not one: the playbook's `env.vars`
   // must not be able to overwrite it, and the secret sanitization does not touch it.
   if (ctx.testSlot) env.TEST_SLOT = ctx.testSlot
@@ -836,7 +927,7 @@ export async function runAction(name: string, action: Action, ctx: RunContext): 
   if (action.containment === 'strong') {
     // CYAU-302 — on a host with the VM backend installed, agent sessions run in a disposable VM; plain shell
     // actions (sync, playbook steps) keep the systemd scope, where a VM boot would buy nothing.
-    const agent = action.type === 'claude' || action.type === 'codex'
+    const agent = action.type === 'claude' || action.type === 'codex' || action.type === 'acp'
     const backend = ctx.strongContainment
       ?? (agent && vmContainmentInstalled() ? sharedVmContainmentBackend() : createStrongContainmentBackend())
     const availability = await backend.available()
@@ -895,13 +986,34 @@ export async function runAction(name: string, action: Action, ctx: RunContext): 
     }
   }
   const streamEvents = stream ? ctx.onStreamEvent : lastMessageFile ? codexEvents : undefined
+  // CYAU-288 — the ACP dialogue: every permission request is judged by the command policy and the guardrail hooks,
+  // and each decision goes to the log. The session updates feed the live narration like Claude's stream.
+  const session = acpSession
+  const dialogue = session
+    ? createAcpDialogue({
+      cwd: built.cwd,
+      prompt: session.prompt,
+      judge: (request) => judgeToolRequest(request, {cwd: built.cwd, hooks: session.hooks, runHook: ctx.runGuardrailHook}),
+      onUpdate: ctx.onStreamEvent,
+      log: (line) => log.write(`${line}\n`, 'stderr'),
+    })
+    : undefined
   // A backend that carries the environment itself (VM) spawns its wrapper without the session's secrets.
   const outcome = await spawnCollect(spawnFn, executed, containment?.command.env ?? env, timeoutMs, (chunk, source, truncated) => {
     if (truncated) log.truncate()
     log.write(chunk, source)
   }, ctx.signal, {...ctx, containment, streamEvents, logStreamEvents: lastMessageFile !== undefined,
-    quotaRuntime: action.type === 'shell' ? undefined : action.type})
+    dialogue, quotaRuntime: action.type === 'claude' || action.type === 'codex' ? action.type : undefined})
   const durationMs = clock() - startedAt
+  let acpOutcome: AcpOutcome | undefined
+  if (dialogue) {
+    acpOutcome = await dialogue.done
+    outcome.stdout = boundUtf8(acpOutcome.text, OUTPUT_MAX_BYTES)
+    outcome.stdoutTruncated ||= Buffer.byteLength(acpOutcome.text) > OUTPUT_MAX_BYTES
+    if (outcome.stdout !== '') log.write(outcome.stdout.endsWith('\n') ? outcome.stdout : `${outcome.stdout}\n`, 'stdout')
+    const ending = acpOutcome.status === 'completed' ? `turn ended: ${acpOutcome.stopReason}` : `turn failed: ${acpOutcome.reason}`
+    log.write(`[acp] ${redactSecrets(ending)}\n`, 'stderr')
+  }
   if (lastMessageFile) {
     const result = codexResult(lastMessageFile, codexLastMessage, outcome.stdout)
     outcome.stdout = result.text
@@ -920,7 +1032,10 @@ export async function runAction(name: string, action: Action, ctx: RunContext): 
   } else if (outcome.timedOut) {
     status = 'timeout'
     errorCode = ErrorCodes.Exec.timeout
-  } else if (outcome.code === 0 && !(outcome.quotaLimit && (action.type === 'claude' || safeStdout.trim() === '')) && !ctx.isError?.(safeStdout)) {
+  } else if (acpOutcome
+    // CYAU-288 — an ACP session succeeds when its turn ended normally; the exit code after the turn says nothing more.
+    ? acpOutcome.status === 'completed' && acpOutcome.stopReason === 'end_turn'
+    : outcome.code === 0 && !(outcome.quotaLimit && (action.type === 'claude' || safeStdout.trim() === '')) && !ctx.isError?.(safeStdout)) {
     status = 'success'
   } else {
     status = 'failure'

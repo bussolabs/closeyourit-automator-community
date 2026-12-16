@@ -29,7 +29,7 @@ export type PrivateServerAdvice =
 
 export interface PrivateServerInput {
   apiUrl: string | undefined
-  engine: 'claude' | 'codex'
+  engine: 'claude' | 'codex' | 'opencode'
   env?: NodeJS.ProcessEnv
   lookup?: LookupFn
   timeoutMs?: number
@@ -86,7 +86,8 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
  * proposes an entry the guardrails would refuse; an IPv6 address never does (the colons), so it is never proposed.
  */
 export async function privateServerAdvice(input: PrivateServerInput): Promise<PrivateServerAdvice> {
-  if (input.engine !== 'codex' || !input.apiUrl) return {kind: 'none'}
+  // CYAU-288 — OpenCode works behind the same Codex network proxy, so it needs the same advice.
+  if (input.engine === 'claude' || !input.apiUrl) return {kind: 'none'}
   let url: URL
   try {
     url = new URL(input.apiUrl)

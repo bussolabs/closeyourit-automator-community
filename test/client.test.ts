@@ -437,6 +437,13 @@ describe('makeClient#claimNextTicket', () => {
     expect(result.outcome === 'claimed' ? result.lease.work_engine : 'not claimed').toBeUndefined()
   })
 
+  // CYAU-288 — the server can name OpenCode, which works through the agent protocol engine.
+  it('reads OpenCode as the engine that does the work', async () => {
+    const opencode = fakeFetch({ok: true, status: 201, json: {data: {...claimed, work_engine: 'opencode', candidate}}})
+    await expect(makeClient(cfg, opencode.fn, 'cyi_ah_host').claimNextTicket(request))
+      .resolves.toMatchObject({outcome: 'claimed', lease: {work_engine: 'opencode'}})
+  })
+
   it('keeps the work model the server chose and drops an empty one', async () => {
     const named = fakeFetch({ok: true, status: 201, json: {data: {...claimed, work_engine: 'codex', work_model: ' gpt-6-astra ', candidate}}})
     await expect(makeClient(cfg, named.fn, 'cyi_ah_host').claimNextTicket(request))

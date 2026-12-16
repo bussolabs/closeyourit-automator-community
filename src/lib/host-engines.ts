@@ -1,4 +1,4 @@
-import {isReviewerId, isRuntimeId, RUNTIME_IDS, type ReviewerId, type RuntimeId} from './route'
+import {isReviewerId, isRuntimeId, isWorkEngineId, RUNTIME_IDS, type ReviewerId, type RuntimeId, type WorkEngineId} from './route'
 import {type SupporterEngine} from './supporter'
 
 // CYAU-305 — the engines this machine uses, as the server declares them in the response to every accepted beat.
@@ -8,7 +8,7 @@ import {type SupporterEngine} from './supporter'
 // exactly as before this list existed — the prudent default.
 
 export interface HostEngines {
-  work: RuntimeId
+  work: WorkEngineId
   reviewer: ReviewerId
   /** `null` = the server declared the supporter off. */
   supporter: SupporterEngine | null
@@ -29,7 +29,7 @@ export function parseHostEngines(body: unknown): HostEngines | null {
   const engines = (source as {engines?: unknown}).engines
   if (!engines || typeof engines !== 'object' || Array.isArray(engines)) return null
   const {work, reviewer, supporter} = engines as Record<string, unknown>
-  if (!isRuntimeId(work) || !isReviewerId(reviewer)) return null
+  if (!isWorkEngineId(work) || !isReviewerId(reviewer)) return null
   // The supporter engines are the reviewer ones: the two that work plus OpenCode.
   const support = supporter === null ? null : isReviewerId(supporter) ? supporter : undefined
   if (support === undefined) return null
