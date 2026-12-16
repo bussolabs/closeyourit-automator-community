@@ -208,6 +208,12 @@ export const ErrorCodes = {
     // The ticket branch cannot be aligned with its GitHub copy without rewriting local work (conflict, or
     // uncommitted changes in the way): the alignment is undone and the attempt stops (CYAU-270).
     diverged: 'C409-WORKSPACE-007',
+    // The ticket's record of worktree attempt numbers cannot be read: the attempt stops instead of restarting
+    // from 1, which could land it in a folder that once belonged to another attempt (CYAU-281).
+    attemptsUnreadable: 'C409-WORKSPACE-008',
+    // A session still works in the folder of a previous attempt: the new attempt does not start, so that
+    // session keeps its branch (CYAU-281).
+    busy: 'C409-WORKSPACE-009',
     // CYAU-311 — the code server did not confirm the base branch commit and no trusted one is kept: the work does not
     // start from the local copy, which an agent session can rewrite.
     untrustedBase: 'C503-WORKSPACE-008',

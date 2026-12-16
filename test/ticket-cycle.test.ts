@@ -15,9 +15,12 @@ import {
   disagreementSummary,
   unknownConfirmedIds,
   upheldPreviousFindings,
+  interruptedPhaseWorktree,
+  isWorkspaceStopWithReason,
   makeTicketCycleProvider,
   testSlotFor,
 } from '../src/lib/ticket-cycle'
+import {recordConversation} from '../src/lib/agent-conversation'
 import {ReviewExecutionEvidenceSchema} from '../src/lib/ticket-evidence'
 import {OVERSIZED_DIFF_FAILURE, ReviewSnapshotExecutionError} from '../src/lib/review-execution'
 import {type PrepareResult} from '../src/lib/workspace'
@@ -558,6 +561,83 @@ describe('persistent ticket cycle', () => {
     await expect(cycle.prepare(input)).rejects.toMatchObject({code: ErrorCodes.Workspace.diverged, message: expect.stringContaining('conflitto')})
     expect(readRun(runPath(input.runId, runsBase)).run?.checkpoints.map((entry) => entry.phase))
       .toEqual(['validating', 'blocked'])
+  })
+
+  // CYAU-281 — which folder the run works in.
+  describe('one folder per attempt', () => {
+    it('a new run asks for a NEW attempt folder, then checks only that folder', async () => {
+      const prepareWorkspace = vi.fn(() => ({...workspace, worktreePath: '/managed/worktrees/CYAU/CYAU-35-2', repoAction: 'clone' as const, worktreeAction: 'add' as const}))
+      const inspectWorkspace = vi.fn(() => ({...workspace, worktreePath: '/managed/worktrees/CYAU/CYAU-35-2'}))
+      const lifecycle = await provider(temporaryDirectory(), {prepareWorkspace, inspectWorkspace}).prepare(input)
+      await lifecycle.beforeRuntime()
+
+      expect(prepareWorkspace).toHaveBeenCalledTimes(1)
+      expect(prepareWorkspace.mock.calls[0]).toEqual([expect.not.objectContaining({worktree: expect.anything()})])
+      expect(inspectWorkspace.mock.calls.length).toBeGreaterThanOrEqual(2)
+      for (const call of inspectWorkspace.mock.calls) {
+        expect(call).toEqual([expect.objectContaining({worktree: '/managed/worktrees/CYAU/CYAU-35-2'})])
+      }
+      expect(lifecycle.authorizedCwd).toBe('/managed/worktrees/CYAU/CYAU-35-2')
+    })
+
+    it('the same run resumed continues in the folder its checkpoints recorded', async () => {
+      const runsBase = temporaryDirectory()
+      await provider(runsBase).prepare(input)
+      const prepareWorkspace = vi.fn(() => workspace)
+      await provider(runsBase, {prepareWorkspace}).prepare(input)
+
+      expect(prepareWorkspace.mock.calls[0]).toEqual([expect.objectContaining({worktree: workspace.worktreePath})])
+    })
+
+    it('a phase a restart interrupted continues in the folder of its conversation', async () => {
+      const prepareWorkspace = vi.fn(() => workspace)
+      const interruptedWorktree = vi.fn(() => workspace.worktreePath)
+      await provider(temporaryDirectory(), {prepareWorkspace, interruptedWorktree}).prepare({...input, phase: 'autopilot'})
+
+      expect(interruptedWorktree).toHaveBeenCalledWith(expect.objectContaining({ticket: 'CYAU-35', phase: 'autopilot'}))
+      expect(prepareWorkspace.mock.calls[0]).toEqual([expect.objectContaining({worktree: workspace.worktreePath})])
+    })
+
+    it('interruptedPhaseWorktree: only a recent conversation, in a folder of this ticket still on disk', () => {
+      const conversations = temporaryDirectory()
+      const base = temporaryDirectory()
+      const folder = path.join(base, 'CYAU', 'CYAU-35-2')
+      fs.mkdirSync(folder, {recursive: true})
+      const now = new Date('2026-07-14T10:00:00.000Z')
+      const record = (cwd: string, ticket = 'CYAU-35') => recordConversation(conversations, {
+        ticket, phase: 'autopilot', engine: 'claude', cwd, fingerprint: 'f'.repeat(64),
+      }, '11111111-2222-4333-8444-555555555555', now)
+      const target = {project: 'CYAU', ticket: 'CYAU-35', phase: 'autopilot'}
+
+      expect(interruptedPhaseWorktree(target, conversations, base, now)).toBeNull()
+      record(folder)
+      expect(interruptedPhaseWorktree(target, conversations, base, now)).toBe(folder)
+      expect(interruptedPhaseWorktree({...target, phase: undefined}, conversations, base, now)).toBeNull()
+      expect(interruptedPhaseWorktree(target, conversations, base, new Date('2026-08-14T10:00:00.000Z'))).toBeNull()
+      record(path.join(base, 'CYAU', 'CYAU-35-9'))
+      expect(interruptedPhaseWorktree(target, conversations, base, now)).toBeNull()
+      record(path.join(base, 'CYAU', 'CYAU-36-1'))
+      expect(interruptedPhaseWorktree(target, conversations, base, now)).toBeNull()
+    })
+
+    it('isWorkspaceStopWithReason names the workspace stops that keep their own reason', () => {
+      expect(isWorkspaceStopWithReason(new AutomatorError(ErrorCodes.Workspace.busy, 'x', 1))).toBe(true)
+      expect(isWorkspaceStopWithReason(new AutomatorError(ErrorCodes.Workspace.diverged, 'x', 1))).toBe(true)
+      expect(isWorkspaceStopWithReason(new AutomatorError(ErrorCodes.Workspace.mismatch, 'x', 1))).toBe(false)
+      expect(isWorkspaceStopWithReason(new Error('x'))).toBe(false)
+    })
+
+    it.each([
+      [ErrorCodes.Workspace.attemptsUnreadable, 'Attempt ledger for ticket CYAU-35 unreadable'],
+      [ErrorCodes.Workspace.busy, 'Una sessione lavora ancora in /managed/worktrees/CYAU/CYAU-35-1'],
+    ])('a workspace stop %s blocks the run and keeps its own reason', async (code, message) => {
+      const runsBase = temporaryDirectory()
+      const cycle = provider(runsBase, {prepareWorkspace: vi.fn(() => { throw new AutomatorError(code, message, 1) })})
+
+      await expect(cycle.prepare(input)).rejects.toMatchObject({code, message})
+      expect(readRun(runPath(input.runId, runsBase)).run?.checkpoints.map((entry) => entry.phase))
+        .toEqual(['validating', 'blocked'])
+    })
   })
 
   it('re-attests branch and worktree right before the runtime', async () => {

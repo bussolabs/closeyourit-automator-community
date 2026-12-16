@@ -241,6 +241,21 @@ describe('transition command — punto di lavoro (worktree)', () => {
     expect(cp?.worktree).toBe(wt)
     expect(cp?.branch).toBe('ticket/CYAU-16')
   })
+
+  // CYAU-281 — one folder per attempt: the command looks at the latest one.
+  it('with --project and --ticket finds the folder of the latest attempt', async () => {
+    makeRepo(path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-16-2'), 'ticket/OLD')
+    const latest = path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-16-10')
+    const managed = path.join(dataDir, 'repositories', 'acme', 'widget')
+    makeRepo(managed, 'main')
+    git(managed, ['worktree', 'add', '-b', 'ticket/CYAU-16', latest])
+    seedRun('run-1', ['ready'])
+
+    await runCaptured(Transition, ['run-1', 'implementing', '--project', 'CYAU', '--ticket', 'CYAU-16'])
+    const cp = readRun(runFile('run-1')).run?.checkpoints.at(-1)
+    expect(cp?.worktree).toBe(latest)
+    expect(cp?.branch).toBe('ticket/CYAU-16')
+  })
 })
 
 describe('transition command — validation and robustness', () => {

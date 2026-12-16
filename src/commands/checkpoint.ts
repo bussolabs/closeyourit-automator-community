@@ -2,7 +2,7 @@ import {Args, Flags} from '@oclif/core'
 import {BaseCommand} from '../base'
 import {defaultCheckpointGit, deriveCheckpoint} from '../lib/checkpoint'
 import {checkpointPublicationAt, type Checkpoint as CheckpointData, mutateRunAtomically, recordCheckpoint, runPath, type RunStatus} from '../lib/state'
-import {worktreePath} from '../lib/workspace'
+import {latestTicketWorktree} from '../lib/workspace'
 import {AutomatorError, ErrorCodes} from '../errors/error-codes'
 
 const OUTCOMES = ['success', 'failure', 'timeout', 'skipped'] as const
@@ -25,7 +25,7 @@ export default class Checkpoint extends BaseCommand {
     ticket: Flags.string({description: 'codice del ticket lavorato (es. CYAU-12)'}),
     repository: Flags.string({description: 'repository della lavorazione, owner/repo'}),
     runtime: Flags.string({description: 'runtime che lavora la lavorazione (es. claude, codex) → mostrato nella dashboard (CYAU-31)'}),
-    project: Flags.string({description: 'project-key per derivare il worktree gestito (worktrees/<project>/<ticket>); richiede --ticket'}),
+    project: Flags.string({description: 'Project key for the latest managed attempt worktree (worktrees/<project>/<ticket>-<n>). Requires --ticket.'}),
     worktree: Flags.string({description: 'path del worktree della lavorazione (alternativa a --project/--ticket)'}),
     commit: Flags.string({description: 'commit da registrare (default: HEAD del worktree)'}),
     artifact: Flags.string({description: 'artefatto prodotto dalla fase (ripetibile)', multiple: true}),
@@ -85,10 +85,13 @@ export default class Checkpoint extends BaseCommand {
   }
 }
 
-/** The worktree is explicit (--worktree) or derived from the managed layout (--project + --ticket); without either, it is an error. */
+/**
+ * The worktree is explicit (--worktree) or the ticket's latest attempt folder (--project + --ticket, CYAU-281);
+ * without either, it is an error.
+ */
 function resolveWorktree(flags: {worktree?: string; project?: string; ticket?: string}): string {
   if (flags.worktree) return flags.worktree
-  if (flags.project && flags.ticket) return worktreePath(flags.project, flags.ticket)
+  if (flags.project && flags.ticket) return latestTicketWorktree(flags.project, flags.ticket)
   throw new AutomatorError(
     ErrorCodes.State.noWorktree,
     'Impossibile determinare il worktree della lavorazione: passa --worktree, oppure --project e --ticket',

@@ -35,6 +35,7 @@ describe('host git reads on a ticket folder go through the guard', () => {
   beforeEach(() => {
     fixture = createManagedFixture()
     vi.stubEnv('AUTOMATOR_DATA_DIR', fixture.dataDir)
+    vi.stubEnv('AUTOMATOR_STATE_DIR', path.join(fixture.root, 'state'))
   })
 
   afterEach(() => {
@@ -93,13 +94,25 @@ describe('host git reads on a ticket folder go through the guard', () => {
     expect(firedMarkers(fixture)).toEqual([])
   })
 
-  it('preparing the ticket folder again reuses it, aligns it and starts no planted program', () => {
+  it('resuming the same attempt reuses it, aligns it and starts no planted program', () => {
+    plantHostileRepository(fixture)
+    const git = defaultWorkspaceGit(undefined, undefined, () => null)
+
+    const prepared = prepareWorkspace({fullName: 'acme/widget', projectKey: 'ACME', ticket: 'ACME-1', url: fixture.origin, worktree: fixture.worktree}, git)
+    expect(prepared).toMatchObject({repoPath: fixture.repoPath, worktreePath: fixture.worktree, repoAction: 'reuse', worktreeAction: 'reuse'})
+    expect(git.currentBranch(fixture.worktree)).toBe(fixture.branch)
+    expect(git.defaultRemoteBranch(fixture.repoPath)).toBe('origin/main')
+    expect(firedMarkers(fixture)).toEqual([])
+  })
+
+  it('a fresh attempt leaves the previous worktree detached and starts no planted program', () => {
     plantHostileRepository(fixture)
     const git = defaultWorkspaceGit(undefined, undefined, () => null)
 
     const prepared = prepareWorkspace({fullName: 'acme/widget', projectKey: 'ACME', ticket: 'ACME-1', url: fixture.origin}, git)
-    expect(prepared).toMatchObject({repoPath: fixture.repoPath, worktreePath: fixture.worktree, repoAction: 'reuse', worktreeAction: 'reuse'})
-    expect(git.currentBranch(fixture.worktree)).toBe(fixture.branch)
+    expect(prepared).toMatchObject({repoPath: fixture.repoPath, worktreePath: fixture.worktree + '-1', repoAction: 'reuse', worktreeAction: 'add'})
+    expect(git.currentBranch(fixture.worktree)).toBeNull()
+    expect(git.currentBranch(prepared.worktreePath)).toBe(fixture.branch)
     expect(git.defaultRemoteBranch(fixture.repoPath)).toBe('origin/main')
     expect(firedMarkers(fixture)).toEqual([])
   })

@@ -123,6 +123,20 @@ describe('checkpoint command', () => {
     expect(readRun(runFile('run-1')).run?.checkpoints[0].worktree).toBe(wt)
   })
 
+  // CYAU-281 — one folder per attempt: the command looks at the latest one, not at a path derived from the code.
+  it('with --project and --ticket finds the folder of the latest attempt', async () => {
+    makeRepo(path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-12'), 'ticket/OLD')
+    makeRepo(path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-12-1'), 'ticket/OLD')
+    const latest = path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-12-3')
+    const managed = path.join(dataDir, 'repositories', 'acme', 'widget')
+    makeRepo(managed, 'main')
+    git(managed, ['worktree', 'add', '-b', 'ticket/CYAU-12', latest])
+
+    await runCaptured(Checkpoint, ['run-1', 'setup', '--project', 'CYAU', '--ticket', 'CYAU-12'])
+
+    expect(readRun(runFile('run-1')).run?.checkpoints[0]).toMatchObject({worktree: latest, branch: 'ticket/CYAU-12'})
+  })
+
   it('--dry-run derives and shows the checkpoint without persisting it', async () => {
     const {result} = await runCaptured(Checkpoint, ['run-1', 'setup', '--worktree', repo, '--dry-run'])
     expect((result as {dryRun: boolean}).dryRun).toBe(true)

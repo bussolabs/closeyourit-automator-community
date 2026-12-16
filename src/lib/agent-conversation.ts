@@ -185,6 +185,18 @@ export function chooseConversation(
  */
 export const CONVERSATION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 
+/**
+ * CYAU-281 — the working folder of a ticket phase whose conversation is still recorded, i.e. a phase a restart cut
+ * short (the entry is removed when a phase ends). Null when there is none, it is unreadable, or too old to resume:
+ * the attempt that follows then starts in a new folder.
+ */
+export function interruptedConversationFolder(dir: string, ticket: string, phase: string, now: Date = new Date()): string | null {
+  const read = readConversationEntry(dir, ticket, phase)
+  if (read.status !== 'ok') return null
+  const age = now.getTime() - Date.parse(read.entry.recorded_at)
+  return age <= CONVERSATION_MAX_AGE_MS ? read.entry.cwd : null
+}
+
 function mismatch(store: ConversationStore, entry: ConversationEntry, target: ConversationTarget, now: Date): string | undefined {
   if (entry.engine !== target.engine) return `conversation recorded for ${entry.engine}, phase runs on ${target.engine}`
   if (entry.cwd !== path.resolve(target.cwd)) return 'conversation recorded in a different working folder'

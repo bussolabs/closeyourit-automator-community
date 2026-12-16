@@ -168,6 +168,27 @@ describe('recovery command — recupero da remoto', () => {
       fs.rmSync(clone, {recursive: true, force: true})
     }
   })
+
+  // CYAU-281 — one folder per attempt: --project and --ticket lead to the latest attempt's folder.
+  it('--project and --ticket probe the folder of the latest attempt', async () => {
+    const {clone} = makeCloneWithRemote()
+    try {
+      const pushed = gitIn(clone, ['rev-parse', 'HEAD'])
+      const latest = path.join(stateDir, 'worktrees', 'CYAU', 'CYAU-15-2')
+      fs.mkdirSync(path.join(stateDir, 'worktrees', 'CYAU', 'CYAU-15-1'), {recursive: true})
+      const managed = path.join(stateDir, 'repositories', 'acme', 'widget')
+      fs.mkdirSync(path.dirname(managed), {recursive: true})
+      fs.renameSync(clone, managed)
+      gitIn(managed, ['checkout', '--detach'])
+      gitIn(managed, ['worktree', 'add', latest, 'ticket/CYAU-15'])
+      seedRun('run-1', [checkpoint({phase: 'commit', commit: pushed, worktree: null, dirty: false})])
+
+      const {result} = await runCaptured(Recovery, ['run-1', '--project', 'CYAU', '--ticket', 'CYAU-15'])
+      expect((result as {reason: string}).reason).toBe('remote-resume')
+    } finally {
+      fs.rmSync(clone, {recursive: true, force: true})
+    }
+  })
 })
 
 describe('recovery command — robustezza e output', () => {

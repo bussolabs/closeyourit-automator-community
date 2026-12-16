@@ -4,7 +4,7 @@ import {loadSecrets} from '../lib/config'
 import {readLease} from '../lib/lease'
 import {auditRecovery, defaultRecoveryGit, type RecoveryPlan} from '../lib/recovery'
 import {type Checkpoint, latestCheckpoint, readRunAtomically, runPath} from '../lib/state'
-import {worktreePath} from '../lib/workspace'
+import {latestTicketWorktree} from '../lib/workspace'
 import {AutomatorError, ErrorCodes} from '../errors/error-codes'
 
 export default class Recovery extends BaseCommand {
@@ -23,7 +23,7 @@ export default class Recovery extends BaseCommand {
 
   static flags = {
     ticket: Flags.string({description: 'codice del ticket (default: quello del run record); serve per leggere il lease'}),
-    project: Flags.string({description: 'project-key per derivare il worktree gestito (worktrees/<project>/<ticket>); richiede --ticket'}),
+    project: Flags.string({description: 'Project key for the latest managed attempt worktree (worktrees/<project>/<ticket>-<n>). Requires --ticket.'}),
     worktree: Flags.string({description: 'path del worktree da sondare per il branch remoto (default: quello dell\'ultimo checkpoint)'}),
   }
 
@@ -84,13 +84,13 @@ function fmt(value: boolean | null): string {
 }
 
 /**
- * The worktree to probe for the remote branch: explicit (--worktree), derived from the managed layout
- * (--project + --ticket), or the one recorded in the last checkpoint. Best-effort: null when not resolvable
+ * The worktree to probe for the remote branch: explicit (--worktree), the ticket's latest attempt folder
+ * (--project + --ticket, CYAU-281), or the one recorded in the last checkpoint. Best-effort: null when not resolvable
  * (→ branch pushed undetermined, recovery stays conservative), unlike `checkpoint` where it is required.
  */
 function resolveWorktree(flags: {worktree?: string; project?: string; ticket?: string}, latest: Checkpoint | null): string | null {
   if (flags.worktree) return flags.worktree
-  if (flags.project && flags.ticket) return worktreePath(flags.project, flags.ticket)
+  if (flags.project && flags.ticket) return latestTicketWorktree(flags.project, flags.ticket)
   return latest?.worktree ?? null
 }
 

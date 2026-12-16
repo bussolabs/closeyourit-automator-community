@@ -58,7 +58,10 @@ export function repositoriesDir(): string {
   return path.join(dataDir(), 'repositories')
 }
 
-/** Isolated per-ticket worktrees, layout `worktrees/<project>/<ticket>` (one per worked ticket). */
+/**
+ * Isolated per-ticket worktrees, layout `worktrees/<project>/<ticket>-<attempt>` (CYAU-281: one per attempt, the
+ * previous ones stay as they were). Folders named `<ticket>` alone come from releases before CYAU-281.
+ */
 export function worktreesDir(): string {
   return path.join(dataDir(), 'worktrees')
 }
@@ -162,6 +165,15 @@ export function usageDir(): string {
  */
 export function ticketAttemptsDir(): string {
   return path.join(stateDir(), 'ticket-attempts')
+}
+
+/**
+ * Directory of the worktree attempt numbers (CYAU-281): one `worktree-attempts/<project>__<code>.json` file per
+ * ticket, with the highest number already given to one of its folders. Without it a number could come back once
+ * its folder is deleted, and an attempt would land in a folder that once belonged to another.
+ */
+export function worktreeAttemptsDir(): string {
+  return path.join(stateDir(), 'worktree-attempts')
 }
 
 /**

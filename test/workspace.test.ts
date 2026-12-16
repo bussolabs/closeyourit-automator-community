@@ -1,4 +1,4 @@
-import {spawnSync} from 'node:child_process'
+import {spawn, spawnSync} from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -7,9 +7,13 @@ import {
   cloneUrl,
   composeManagedIgnore,
   defaultWorkspaceGit,
+  folderHasLiveProcesses,
   type GitSpawnSync,
+  inspectWorkspace,
   isNested,
   isSafeSegment,
+  latestTicketWorktree,
+  parseBranchHolders,
   planWorkspace,
   prepareWorkspace,
   remoteMatches,
@@ -20,9 +24,23 @@ import {
   SANDBOX_PLACEHOLDER_PATHS,
   splitRepo,
   ticketBranch,
+  ticketWorktreeAttempt,
   worktreePath,
 } from '../src/lib/workspace'
 import {AutomatorError, ErrorCodes} from '../src/errors/error-codes'
+
+// CYAU-281 — every preparation reserves an attempt number in the state directory: never the operator's.
+let attemptsState: string
+const savedStateDir = process.env.AUTOMATOR_STATE_DIR
+beforeEach(() => {
+  attemptsState = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-ws-state-'))
+  process.env.AUTOMATOR_STATE_DIR = attemptsState
+})
+afterEach(() => {
+  if (savedStateDir === undefined) delete process.env.AUTOMATOR_STATE_DIR
+  else process.env.AUTOMATOR_STATE_DIR = savedStateDir
+  fs.rmSync(attemptsState, {recursive: true, force: true})
+})
 
 describe('isSafeSegment', () => {
   it('accepts a simple name / with dots / with dashes', () => {
@@ -81,9 +99,55 @@ describe('repositoryPath / worktreePath / ticketBranch / cloneUrl', () => {
     expect(worktreePath('CYAU', 'CYAU-11', '/data/worktrees')).toBe('/data/worktrees/CYAU/CYAU-11')
   })
 
+  // CYAU-281 — one folder per attempt: the ticket code plus the attempt number.
+  it('worktreePath with an attempt compone <base>/<project>/<ticket>-<n>', () => {
+    expect(worktreePath('CYAU', 'CYAU-11', '/data/worktrees', 3)).toBe('/data/worktrees/CYAU/CYAU-11-3')
+    expect(() => worktreePath('CYAU', 'CYAU-11', '/w', 0)).toThrow(AutomatorError)
+    expect(() => worktreePath('CYAU', 'CYAU-11', '/w', 1.5)).toThrow(AutomatorError)
+  })
+
   it('worktreePath rejects unsafe project/ticket', () => {
     expect(() => worktreePath('..', 'CYAU-11', '/w')).toThrow(AutomatorError)
     expect(() => worktreePath('CYAU', 'a/b', '/w')).toThrow(AutomatorError)
+  })
+
+  it('ticketWorktreeAttempt recognizes only the folders of this ticket under the base', () => {
+    expect(ticketWorktreeAttempt('CYAU', 'CYAU-11', '/w/CYAU/CYAU-11-4', '/w')).toBe(4)
+    expect(ticketWorktreeAttempt('CYAU', 'CYAU-11', '/w/CYAU/CYAU-11', '/w')).toBe(0)
+    // Another ticket whose code starts the same way, a non-number, a leading zero, another project, another base.
+    expect(ticketWorktreeAttempt('CYAU', 'CYAU-11', '/w/CYAU/CYAU-112', '/w')).toBeNull()
+    expect(ticketWorktreeAttempt('CYAU', 'CYAU-11', '/w/CYAU/CYAU-11-x', '/w')).toBeNull()
+    expect(ticketWorktreeAttempt('CYAU', 'CYAU-11', '/w/CYAU/CYAU-11-01', '/w')).toBeNull()
+    expect(ticketWorktreeAttempt('CYAU', 'CYAU-11', '/w/CYRA/CYAU-11-1', '/w')).toBeNull()
+    expect(ticketWorktreeAttempt('CYAU', 'CYAU-11', '/elsewhere/CYAU/CYAU-11-1', '/w')).toBeNull()
+    expect(ticketWorktreeAttempt('CYAU', 'CYAU-11', '/w/CYAU/CYAU-11-1/sub', '/w')).toBeNull()
+  })
+
+  it('ticketWorktreeAttempt accepts a folder reported through the real path of a symlinked base', () => {
+    const real = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-ws-real-'))
+    const link = `${real}-link`
+    fs.mkdirSync(path.join(real, 'CYAU'))
+    fs.symlinkSync(real, link)
+    try {
+      expect(ticketWorktreeAttempt('CYAU', 'CYAU-11', path.join(real, 'CYAU', 'CYAU-11-2'), link)).toBe(2)
+    } finally {
+      // unlink, not rmSync: some Node versions follow the link to the directory and refuse it (EISDIR).
+      fs.unlinkSync(link)
+      fs.rmSync(real, {recursive: true, force: true})
+    }
+  })
+
+  it('latestTicketWorktree finds the highest attempt on disk, else the folder of earlier releases', () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-ws-latest-'))
+    try {
+      expect(latestTicketWorktree('CYAU', 'CYAU-11', base)).toBe(path.join(base, 'CYAU', 'CYAU-11'))
+      for (const name of ['CYAU-11', 'CYAU-11-2', 'CYAU-11-10', 'CYAU-112-40', 'CYAU-11-x']) {
+        fs.mkdirSync(path.join(base, 'CYAU', name), {recursive: true})
+      }
+      expect(latestTicketWorktree('CYAU', 'CYAU-11', base)).toBe(path.join(base, 'CYAU', 'CYAU-11-10'))
+    } finally {
+      fs.rmSync(base, {recursive: true, force: true})
+    }
   })
 
   it('ticketBranch → ticket/<ticket>, rejects unsafe tickets', () => {
@@ -171,6 +235,13 @@ describe('planWorkspace', () => {
   it('worktree path occupied by non-git → error, not overwritten', () => {
     expect(() => planWorkspace(state({worktreeExists: true, worktreeIsGit: false}))).toThrow(AutomatorError)
   })
+
+  // CYAU-281 — a new attempt never reuses a folder: whatever is there belongs to another attempt.
+  it('a fresh attempt folder that already exists → error, never reused', () => {
+    expect(planWorkspace(state({repoExists: true, repoIsGit: true}), true)).toEqual({repoAction: 'reuse', worktreeAction: 'add'})
+    expect(() => planWorkspace(state({repoExists: true, repoIsGit: true, worktreeExists: true, worktreeIsGit: true}), true))
+      .toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.occupied}))
+  })
 })
 
 // Fake Git recording the calls: isolates the orchestration (default URL/branch) from the real git.
@@ -185,6 +256,8 @@ type FakeGitProbe = {
   localConfig: Map<string, string>
   managedIgnore: string[]
   trusted: string[]
+  detached: string[]
+  pruned: string[]
 }
 
 function fakeGit(
@@ -195,6 +268,12 @@ function fakeGit(
     defaultRemoteBranch?: string | null
     ghBinary?: string | null
     alignFails?: boolean
+    /** Worktree folders already on disk (git checkouts); the repository follows repoExists/repoIsGit. */
+    folders?: string[]
+    /** Folders git reports as holding the ticket branch. */
+    holders?: string[]
+    /** Folders where a live process works. */
+    busy?: string[]
     /** CYAU-311 — what the server names for the base ref; `throws` simulates a failing question. */
     remoteCommit?: string | null | 'throws'
   } = {},
@@ -206,6 +285,10 @@ function fakeGit(
   const localConfig = new Map<string, string>(Object.entries(state.localConfig ?? {}))
   const managedIgnore: string[] = []
   const trusted: string[] = []
+  const detached: string[] = []
+  const pruned: string[] = []
+  const isRepo = (p: string): boolean => p.startsWith('/r/') || p.startsWith('/data/repositories/')
+  const folders = new Set(state.folders ?? [])
   const asked: string[] = []
   // Annotated so the inner callbacks keep the WorkspaceGit parameter types (noImplicitAny).
   const probe: FakeGitProbe = {
@@ -218,10 +301,16 @@ function fakeGit(
     localConfig,
     managedIgnore,
     trusted,
+    detached,
+    pruned,
     git: {
       ghBinary: () => (state.ghBinary === undefined ? '/usr/bin/gh' : state.ghBinary),
-      exists: () => state.repoExists ?? false,
-      isGitCheckout: () => state.repoIsGit ?? false,
+      exists: (p) => isRepo(p) ? state.repoExists ?? false : folders.has(p),
+      isGitCheckout: (p) => isRepo(p) ? state.repoIsGit ?? false : folders.has(p),
+      branchHolders: () => state.holders ?? [],
+      folderInUse: (dir) => (state.busy ?? []).includes(dir),
+      detachWorktree: (dir) => { detached.push(dir) },
+      pruneWorktrees: (repoDir) => { pruned.push(repoDir) },
       clone: (url, dest) => clones.push({url, dest}),
       hasBranch: () => state.hasBranch ?? false,
       fetchOrigin: (repoDir) => {
@@ -333,7 +422,7 @@ describe('prepareWorkspace (orchestration with fake git)', () => {
       {fullName: 'acme/widget', projectKey: 'ACME', ticket: 'CYAU-11', reposBase: '/r', worktreesBase: '/w'},
       f.git,
     )
-    expect(f.trusted).toEqual(['/w/ACME/CYAU-11'])
+    expect(f.trusted).toEqual(['/w/ACME/CYAU-11-1'])
   })
 
   it('applies the managed ignore to the repository (DoD CYAU-142)', () => {
@@ -356,7 +445,7 @@ describe('prepareWorkspace (orchestration with fake git)', () => {
     expect(f.worktrees).toEqual([
       {
         repoDir: '/data/repositories/acme/widget',
-        worktreeDir: '/data/worktrees/ACME/CYAU-11',
+        worktreeDir: '/data/worktrees/ACME/CYAU-11-1',
         branch: 'ticket/CYAU-11',
         createBranch: true,
         startPoint: 'origin/main',
@@ -427,19 +516,20 @@ describe('prepareWorkspace (orchestration with fake git)', () => {
 
       expect(f.worktrees[0]).toMatchObject({createBranch: false, startPoint: undefined})
       expect(f.fetched).toEqual(['/r/acme/widget'])
-      expect(f.aligned).toEqual([{worktreeDir: '/w/ACME/CYAU-11', branch: 'ticket/CYAU-11'}])
+      expect(f.aligned).toEqual([{worktreeDir: '/w/ACME/CYAU-11-1', branch: 'ticket/CYAU-11'}])
     })
 
-    it('an already present worktree is fetched and aligned at every attempt', () => {
-      const f = fakeGit({repoExists: true, repoIsGit: true})
-      prepareWorkspace(
-        {fullName: 'acme/widget', projectKey: 'ACME', ticket: 'CYAU-11', reposBase: '/r', worktreesBase: '/w'},
+    it('a continued attempt folder is fetched and aligned, never recreated', () => {
+      const f = fakeGit({repoExists: true, repoIsGit: true, folders: ['/w/ACME/CYAU-11-1']})
+      const res = prepareWorkspace(
+        {fullName: 'acme/widget', projectKey: 'ACME', ticket: 'CYAU-11', reposBase: '/r', worktreesBase: '/w', worktree: '/w/ACME/CYAU-11-1'},
         f.git,
       )
 
+      expect(res.worktreeAction).toBe('reuse')
       expect(f.worktrees).toEqual([])
       expect(f.fetched).toEqual(['/r/acme/widget'])
-      expect(f.aligned).toEqual([{worktreeDir: '/w/ACME/CYAU-11', branch: 'ticket/CYAU-11'}])
+      expect(f.aligned).toEqual([{worktreeDir: '/w/ACME/CYAU-11-1', branch: 'ticket/CYAU-11'}])
     })
 
     it('a resumed branch is still aligned when the network does not answer (last known GitHub state)', () => {
@@ -459,6 +549,110 @@ describe('prepareWorkspace (orchestration with fake git)', () => {
         {fullName: 'acme/widget', projectKey: 'ACME', ticket: 'CYAU-11', reposBase: '/r', worktreesBase: '/w'},
         f.git,
       )).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.diverged}))
+    })
+  })
+
+  // CYAU-281 — every new attempt gets a new folder with a number never used before for the ticket.
+  describe('one folder per attempt', () => {
+    const input = {fullName: 'acme/widget', projectKey: 'ACME', ticket: 'CYAU-11', reposBase: '/r', worktreesBase: '/w'}
+
+    it('consecutive attempts get consecutive numbers, recorded in the registry', () => {
+      const f = fakeGit({repoExists: true, repoIsGit: true})
+      expect(prepareWorkspace(input, f.git).worktreePath).toBe('/w/ACME/CYAU-11-1')
+      expect(prepareWorkspace(input, f.git).worktreePath).toBe('/w/ACME/CYAU-11-2')
+      expect(JSON.parse(fs.readFileSync(path.join(attemptsState, 'worktree-attempts', 'ACME__CYAU-11.json'), 'utf8')))
+        .toMatchObject({project: 'ACME', ticket: 'CYAU-11', last: 2})
+    })
+
+    it('a number whose folder is already on disk is skipped, and no existing folder is reused', () => {
+      const f = fakeGit({repoExists: true, repoIsGit: true, folders: ['/w/ACME/CYAU-11-1', '/w/ACME/CYAU-11-2']})
+      const res = prepareWorkspace(input, f.git)
+
+      expect(res.worktreePath).toBe('/w/ACME/CYAU-11-3')
+      expect(res.worktreeAction).toBe('add')
+      expect(f.worktrees.map((entry) => entry.worktreeDir)).toEqual(['/w/ACME/CYAU-11-3'])
+    })
+
+    it('a number never comes back, even after its folder is gone', () => {
+      prepareWorkspace(input, fakeGit({repoExists: true, repoIsGit: true}).git)
+      // The folder of attempt 1 no longer exists on disk: the next attempt is still 2.
+      expect(prepareWorkspace(input, fakeGit({repoExists: true, repoIsGit: true}).git).worktreePath).toBe('/w/ACME/CYAU-11-2')
+    })
+
+    it('an unreadable registry stops the attempt with its reason instead of restarting from 1', () => {
+      fs.mkdirSync(path.join(attemptsState, 'worktree-attempts'), {recursive: true})
+      fs.writeFileSync(path.join(attemptsState, 'worktree-attempts', 'ACME__CYAU-11.json'), '{rovinato')
+      const f = fakeGit({repoExists: true, repoIsGit: true})
+
+      expect(() => prepareWorkspace(input, f.git)).toThrowError(expect.objectContaining({
+        code: ErrorCodes.Workspace.attemptsUnreadable,
+        message: expect.stringContaining('unreadable'),
+      }))
+      expect(f.worktrees).toEqual([])
+    })
+
+    it('the inspection only looks at the next number: it reserves nothing', () => {
+      const f = fakeGit({repoExists: true, repoIsGit: true})
+      expect(inspectWorkspace(input, f.git)).toMatchObject({worktreePath: '/w/ACME/CYAU-11-1', worktreeAction: 'add'})
+      expect(inspectWorkspace(input, f.git).worktreePath).toBe('/w/ACME/CYAU-11-1')
+      expect(fs.existsSync(path.join(attemptsState, 'worktree-attempts'))).toBe(false)
+    })
+
+    it('the previous attempt lets go of the branch and keeps its files; the new folder starts from the branch', () => {
+      const f = fakeGit({
+        repoExists: true, repoIsGit: true, hasBranch: true,
+        folders: ['/w/ACME/CYAU-11', '/w/ACME/CYAU-11-1'], holders: ['/w/ACME/CYAU-11-1'],
+      })
+      const res = prepareWorkspace(input, f.git)
+
+      expect(res.worktreePath).toBe('/w/ACME/CYAU-11-2')
+      expect(f.detached).toEqual(['/w/ACME/CYAU-11-1'])
+      expect(f.pruned).toEqual([])
+      expect(f.worktrees).toEqual([
+        {repoDir: '/r/acme/widget', worktreeDir: '/w/ACME/CYAU-11-2', branch: 'ticket/CYAU-11', createBranch: false, startPoint: undefined},
+      ])
+    })
+
+    it('the folder of an earlier release lets go of the branch too', () => {
+      const f = fakeGit({repoExists: true, repoIsGit: true, hasBranch: true, folders: ['/w/ACME/CYAU-11'], holders: ['/w/ACME/CYAU-11']})
+      expect(prepareWorkspace(input, f.git).worktreePath).toBe('/w/ACME/CYAU-11-1')
+      expect(f.detached).toEqual(['/w/ACME/CYAU-11'])
+    })
+
+    it('a session still working in the previous folder stops the new attempt and leaves that folder alone', () => {
+      const f = fakeGit({
+        repoExists: true, repoIsGit: true, hasBranch: true,
+        folders: ['/w/ACME/CYAU-11-1'], holders: ['/w/ACME/CYAU-11-1'], busy: ['/w/ACME/CYAU-11-1'],
+      })
+
+      expect(() => prepareWorkspace(input, f.git)).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.busy}))
+      expect(f.detached).toEqual([])
+      expect(f.worktrees).toEqual([])
+    })
+
+    it('a branch held by a folder that is not this ticket\'s is never taken from it', () => {
+      const f = fakeGit({repoExists: true, repoIsGit: true, hasBranch: true, folders: ['/elsewhere/x'], holders: ['/elsewhere/x']})
+
+      expect(() => prepareWorkspace(input, f.git)).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.mismatch}))
+      expect(f.detached).toEqual([])
+    })
+
+    it('a registered folder deleted by hand is forgotten (metadata only) instead of blocking the branch', () => {
+      const f = fakeGit({repoExists: true, repoIsGit: true, hasBranch: true, holders: ['/w/ACME/CYAU-11']})
+      prepareWorkspace(input, f.git)
+
+      expect(f.pruned).toEqual(['/r/acme/widget'])
+      expect(f.detached).toEqual([])
+      expect(f.worktrees.map((entry) => entry.worktreeDir)).toEqual(['/w/ACME/CYAU-11-1'])
+    })
+
+    it('continuing refuses a folder that is not this ticket\'s, and one that no longer exists', () => {
+      const f = fakeGit({repoExists: true, repoIsGit: true})
+      expect(() => prepareWorkspace({...input, worktree: '/w/ACME/CYAU-12-1'}, f.git))
+        .toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.mismatch}))
+      expect(() => prepareWorkspace({...input, worktree: '/w/ACME/CYAU-11-4'}, f.git))
+        .toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.mismatch, message: expect.stringContaining('no longer exists')}))
+      expect(f.worktrees).toEqual([])
     })
   })
 
@@ -496,7 +690,7 @@ describe('prepareWorkspace (orchestration with fake git)', () => {
     })
 
     it('a failed fetch gives birth to no trusted point: the server is not even asked', () => {
-      const f = fakeGit({repoExists: true, repoIsGit: true, fetchFails: true})
+      const f = fakeGit({repoExists: true, repoIsGit: true, hasBranch: true, fetchFails: true})
 
       const res = prepareWorkspace(request, f.git)
 
@@ -510,7 +704,7 @@ describe('prepareWorkspace (orchestration with fake git)', () => {
       ['names something that is not a commit id', 'refs/heads/main'],
     ] as const) {
       it(`a server that ${name} confirms nothing`, () => {
-        const f = fakeGit({repoExists: true, repoIsGit: true, remoteCommit})
+        const f = fakeGit({repoExists: true, repoIsGit: true, hasBranch: true, remoteCommit})
 
         expect(prepareWorkspace(request, f.git).confirmedBase).toBeNull()
       })
@@ -539,6 +733,7 @@ describe('prepareWorkspace (orchestration with fake git)', () => {
       const res = prepareWorkspace(request, f.git)
 
       expect(f.worktrees[0]).toMatchObject({createBranch: false, startPoint: undefined})
+      expect(res.worktreePath).toBe('/w/ACME/CYAU-11-1')
       expect(res.confirmedBase).toBeNull()
     })
 
@@ -762,13 +957,17 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
   const prepare = (ticket: string, projectKey = 'ACME'): ReturnType<typeof prepareWorkspace> =>
     prepareWorkspace({fullName: 'acme/widget', projectKey, ticket, url: origin, reposBase, worktreesBase})
 
+  // The same attempt resumed in its recorded folder (CYAU-281).
+  const resume = (ticket: string, worktree: string): ReturnType<typeof prepareWorkspace> =>
+    prepareWorkspace({fullName: 'acme/widget', projectKey: 'ACME', ticket, url: origin, reposBase, worktreesBase, worktree})
+
   it('missing checkout → clones the repo and creates the isolated worktree on the ticket branch', () => {
     const res = prepare('CYAU-11')
 
     expect(res.repoAction).toBe('clone')
     expect(res.worktreeAction).toBe('add')
     expect(res.repoPath).toBe(path.join(reposBase, 'acme', 'widget'))
-    expect(res.worktreePath).toBe(path.join(worktreesBase, 'ACME', 'CYAU-11'))
+    expect(res.worktreePath).toBe(path.join(worktreesBase, 'ACME', 'CYAU-11-1'))
     expect(res.branch).toBe('ticket/CYAU-11')
     expect(fs.existsSync(path.join(res.repoPath, '.git'))).toBe(true)
     expect(fs.existsSync(path.join(res.worktreePath, '.git'))).toBe(true)
@@ -805,7 +1004,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
     fs.mkdirSync(path.join(first.worktreePath, '.claude'))
     for (const relative of SANDBOX_PLACEHOLDER_PATHS) placeholder(first.worktreePath, relative)
 
-    const second = prepare('CYAU-367')
+    const second = resume('CYAU-367', first.worktreePath)
 
     expect(second.worktreeAction).toBe('reuse')
     expect(spawnSync('git', ['-C', second.worktreePath, 'status', '--porcelain', '--untracked-files=all'], {encoding: 'utf8'}).stdout).toBe('')
@@ -836,7 +1035,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
     expect(fs.readFileSync(excludePath, 'utf8')).toContain('node_modules/')
   })
 
-  it('rerun for the same ticket is idempotent and PRESERVES the unmerged work', () => {
+  it('resuming the same attempt continues in its folder and PRESERVES the unmerged work', () => {
     const first = prepare('CYAU-11')
     // Uncommitted work in the worktree: it must never be deleted.
     fs.writeFileSync(path.join(first.worktreePath, 'wip.txt'), 'work in progress\n')
@@ -844,11 +1043,48 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
     expect(probe.worktreeInfo(first.repoPath, first.worktreePath)).toEqual({branch: 'ticket/CYAU-11', detached: false})
     expect(probe.currentBranch(first.worktreePath)).toBe('ticket/CYAU-11')
 
-    const second = prepare('CYAU-11')
+    const second = resume('CYAU-11', first.worktreePath)
 
     expect(second.repoAction).toBe('reuse')
     expect(second.worktreeAction).toBe('reuse')
+    expect(second.worktreePath).toBe(first.worktreePath)
     expect(fs.readFileSync(path.join(second.worktreePath, 'wip.txt'), 'utf8')).toBe('work in progress\n')
+  })
+
+  // CYAU-281 — scenarios 1 and 2: the second attempt works in folder 2, starting from the work committed on the
+  // ticket branch; folder 1 keeps exactly its files, uncommitted ones included, and only lets go of the branch.
+  it('a new attempt works in a new folder from the committed work; the previous folder stays identical', () => {
+    const first = prepare('CYAU-11')
+    fs.writeFileSync(path.join(first.worktreePath, 'saved.txt'), 'saved\n')
+    git(['-C', first.worktreePath, 'add', 'saved.txt'])
+    git(['-C', first.worktreePath, '-c', 'user.email=t@e.st', '-c', 'user.name=Test', 'commit', '-qm', 'first attempt'])
+    fs.writeFileSync(path.join(first.worktreePath, 'wip.txt'), 'unsaved\n')
+    const head = spawnSync('git', ['-C', first.worktreePath, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).stdout.trim()
+    const filesBefore = fs.readdirSync(first.worktreePath).sort()
+
+    const second = prepare('CYAU-11')
+
+    expect(second.worktreeAction).toBe('add')
+    expect(second.worktreePath).toBe(path.join(worktreesBase, 'ACME', 'CYAU-11-2'))
+    expect(currentBranch(second.worktreePath)).toBe('ticket/CYAU-11')
+    expect(spawnSync('git', ['-C', second.worktreePath, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).stdout.trim()).toBe(head)
+    expect(fs.readFileSync(path.join(second.worktreePath, 'saved.txt'), 'utf8')).toBe('saved\n')
+    expect(fs.existsSync(path.join(second.worktreePath, 'wip.txt'))).toBe(false)
+    // Folder 1: same files, same commit, its uncommitted work intact — only off the branch.
+    expect(fs.readdirSync(first.worktreePath).sort()).toEqual(filesBefore)
+    expect(fs.readFileSync(path.join(first.worktreePath, 'wip.txt'), 'utf8')).toBe('unsaved\n')
+    expect(currentBranch(first.worktreePath)).toBe('HEAD')
+    expect(spawnSync('git', ['-C', first.worktreePath, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).stdout.trim()).toBe(head)
+    expect(latestTicketWorktree('ACME', 'CYAU-11', worktreesBase)).toBe(second.worktreePath)
+  })
+
+  it('branchHolders lists the folders that hold a branch; folderInUse sees nobody in an idle folder', () => {
+    const first = prepare('CYAU-11')
+    const probe = defaultWorkspaceGit()
+    expect(probe.branchHolders(first.repoPath, 'ticket/CYAU-11').map((holder) => fs.realpathSync(holder)))
+      .toEqual([fs.realpathSync(first.worktreePath)])
+    expect(probe.branchHolders(first.repoPath, 'ticket/NONE')).toEqual([])
+    expect(probe.folderInUse(first.worktreePath)).toBe(false)
   })
 
   it('rejects the reuse if origin belongs to a different repository and preserves the work', () => {
@@ -865,7 +1101,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
     git(['-C', first.worktreePath, 'switch', '-c', 'ticket/OTHER'])
     fs.writeFileSync(path.join(first.worktreePath, 'wip.txt'), 'branch sbagliato\n')
 
-    expect(() => prepare('CYAU-11')).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.mismatch}))
+    expect(() => resume('CYAU-11', first.worktreePath)).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.mismatch}))
     expect(currentBranch(first.worktreePath)).toBe('ticket/OTHER')
     expect(fs.readFileSync(path.join(first.worktreePath, 'wip.txt'), 'utf8')).toBe('branch sbagliato\n')
   })
@@ -874,7 +1110,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
     const first = prepare('CYAU-11')
     git(['-C', first.worktreePath, 'checkout', '--detach', 'HEAD'])
 
-    expect(() => prepare('CYAU-11')).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.mismatch}))
+    expect(() => resume('CYAU-11', first.worktreePath)).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.mismatch}))
     expect(currentBranch(first.worktreePath)).toBe('HEAD')
   })
 
@@ -885,7 +1121,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
     fs.mkdirSync(path.dirname(wtPath), {recursive: true})
     git(['clone', '--', origin, wtPath])
 
-    expect(() => prepare('CYAU-11')).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.mismatch}))
+    expect(() => resume('CYAU-11', wtPath)).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.mismatch}))
     expect(fs.existsSync(path.join(wtPath, 'README.md'))).toBe(true)
   })
 
@@ -895,17 +1131,17 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
 
     expect(res.repoAction).toBe('reuse')
     expect(res.worktreeAction).toBe('add')
-    expect(res.worktreePath).toBe(path.join(worktreesBase, 'ACME', 'CYAU-12'))
+    expect(res.worktreePath).toBe(path.join(worktreesBase, 'ACME', 'CYAU-12-1'))
     expect(currentBranch(res.worktreePath)).toBe('ticket/CYAU-12')
     // The two worktrees coexist, each isolated.
-    expect(fs.existsSync(path.join(worktreesBase, 'ACME', 'CYAU-11'))).toBe(true)
+    expect(fs.existsSync(path.join(worktreesBase, 'ACME', 'CYAU-11-1'))).toBe(true)
   })
 
   it('an already existing ticket branch is reused (checkout, not recreated)', () => {
     const repoPath = repositoryPath('acme/widget', reposBase)
     prepareWorkspace({fullName: 'acme/widget', projectKey: 'ACME', ticket: 'CYAU-11', url: origin, reposBase, worktreesBase})
     // Remove only the worktree dir (simulates a cleaned-up worktree) leaving the branch in the repo.
-    git(['-C', repoPath, 'worktree', 'remove', '--force', path.join(worktreesBase, 'ACME', 'CYAU-11')])
+    git(['-C', repoPath, 'worktree', 'remove', '--force', path.join(worktreesBase, 'ACME', 'CYAU-11-1')])
     expect(defaultWorkspaceGit().hasBranch(repoPath, 'ticket/CYAU-11')).toBe(true)
 
     const res = prepareWorkspace({fullName: 'acme/widget', projectKey: 'ACME', ticket: 'CYAU-11', url: origin, reposBase, worktreesBase})
@@ -1015,7 +1251,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       // An interrupted attempt left an uncommitted file: the fast-forward keeps it.
       fs.writeFileSync(path.join(first.worktreePath, 'wip.txt'), 'non salvato\n')
 
-      const second = prepare('CYAU-11')
+      const second = resume('CYAU-11', first.worktreePath)
 
       expect(second.worktreeAction).toBe('reuse')
       expect(sha(second.worktreePath)).toBe(remoteHead)
@@ -1039,7 +1275,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       commit(first.worktreePath, 'local.txt', 'non pubblicato\n', 'local only')
       const localHead = sha(first.worktreePath)
 
-      const second = prepare('CYAU-11')
+      const second = resume('CYAU-11', first.worktreePath)
 
       expect(sha(second.worktreePath)).toBe(localHead)
       expect(fs.readFileSync(path.join(second.worktreePath, 'local.txt'), 'utf8')).toBe('non pubblicato\n')
@@ -1051,7 +1287,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       commit(first.worktreePath, 'local.txt', 'non pubblicato\n', 'local only')
       const remoteHead = publishFromElsewhere('review-fix.txt', 'dalla revisione\n')
 
-      const second = prepare('CYAU-11')
+      const second = resume('CYAU-11', first.worktreePath)
 
       expect(sha(second.worktreePath, 'HEAD~1')).toBe(remoteHead)
       expect(fs.readFileSync(path.join(second.worktreePath, 'local.txt'), 'utf8')).toBe('non pubblicato\n')
@@ -1074,6 +1310,10 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
 
       const second = prepare('CYAU-11')
 
+      expect(second.worktreePath).not.toBe(first.worktreePath)
+      expect(sha(first.worktreePath)).toBe(localHead)
+      expect(currentBranch(first.worktreePath)).toBe('HEAD')
+      expect(fs.readFileSync(path.join(first.worktreePath, 'work.txt'), 'utf8')).toBe('versione locale\n')
       expect(sha(second.worktreePath)).toBe(remoteHead)
       expect(currentBranch(second.worktreePath)).toBe(BRANCH)
       expect(rebaseInProgress(second.worktreePath)).toBe(false)
@@ -1104,7 +1344,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       const localHead = localMergeWithOwnChanges(first.worktreePath)
       const remoteHead = publishFromElsewhere('review-fix.txt', 'dalla revisione\n')
 
-      const second = prepare('CYAU-11')
+      const second = resume('CYAU-11', first.worktreePath)
 
       // Nothing rewritten: the local merge is the first parent, GitHub's head the second.
       expect(sha(second.worktreePath, 'HEAD^1')).toBe(localHead)
@@ -1125,6 +1365,10 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
 
       const second = prepare('CYAU-11')
 
+      expect(second.worktreePath).not.toBe(first.worktreePath)
+      expect(sha(first.worktreePath)).toBe(localHead)
+      expect(fs.readFileSync(path.join(first.worktreePath, 'work.txt'), 'utf8')).toBe('versione locale\n')
+      expect(fs.readFileSync(path.join(first.worktreePath, 'merge-only.txt'), 'utf8')).toBe('solo nel merge\n')
       expect(sha(second.worktreePath)).toBe(remoteHead)
       expect(spawnSync('git', ['-C', second.worktreePath, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD']).status).not.toBe(0)
       expect(spawnSync('git', ['-C', second.worktreePath, 'status', '--porcelain'], {encoding: 'utf8'}).stdout).toBe('')
@@ -1138,7 +1382,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       publishFromElsewhere('review-fix.txt', 'dalla revisione\n')
       fs.writeFileSync(path.join(first.worktreePath, 'work.txt'), 'modifica non salvata\n')
 
-      expect(() => prepare('CYAU-11')).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.diverged}))
+      expect(() => resume('CYAU-11', first.worktreePath)).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.diverged}))
       expect(sha(first.worktreePath)).toBe(localHead)
       expect(fs.readFileSync(path.join(first.worktreePath, 'work.txt'), 'utf8')).toBe('modifica non salvata\n')
     })
@@ -1151,7 +1395,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       publishFromElsewhere('review-fix.txt', 'dalla revisione\n')
       fs.writeFileSync(path.join(first.worktreePath, 'review-fix.txt'), 'mai salvato\n')
 
-      expect(() => prepare('CYAU-11')).toThrowError(expect.objectContaining({
+      expect(() => resume('CYAU-11', first.worktreePath)).toThrowError(expect.objectContaining({
         code: ErrorCodes.Workspace.diverged,
         message: expect.stringContaining('review-fix.txt'),
       }))
@@ -1169,7 +1413,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       publishFromElsewhere('secret.env', 'dalla revisione\n')
       fs.writeFileSync(path.join(first.worktreePath, 'secret.env'), 'TOKEN=locale\n')
 
-      expect(() => prepare('CYAU-11')).toThrowError(expect.objectContaining({message: expect.stringContaining('secret.env')}))
+      expect(() => resume('CYAU-11', first.worktreePath)).toThrowError(expect.objectContaining({message: expect.stringContaining('secret.env')}))
       expect(sha(first.worktreePath)).toBe(localHead)
       expect(fs.readFileSync(path.join(first.worktreePath, 'secret.env'), 'utf8')).toBe('TOKEN=locale\n')
     })
@@ -1181,7 +1425,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       publishFromElsewhere('assets/config.json', '{}\n')
       fs.writeFileSync(path.join(first.worktreePath, 'assets'), 'mai salvato\n')
 
-      expect(() => prepare('CYAU-11')).toThrowError(expect.objectContaining({
+      expect(() => resume('CYAU-11', first.worktreePath)).toThrowError(expect.objectContaining({
         code: ErrorCodes.Workspace.diverged,
         message: expect.stringContaining('assets'),
       }))
@@ -1200,7 +1444,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       git(['-C', other, 'push', '-q', 'origin', BRANCH])
       const remoteHead = sha(other)
 
-      const second = prepare('CYAU-11')
+      const second = resume('CYAU-11', first.worktreePath)
 
       expect(sha(second.worktreePath, 'HEAD~1')).toBe(remoteHead)
       expect(fs.readFileSync(path.join(second.worktreePath, 'work.txt', 'notes.md'), 'utf8')).toBe('ora una cartella\n')
@@ -1212,7 +1456,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       const remoteHead = publishFromElsewhere('review-fix.txt', 'dalla revisione\n')
       fs.writeFileSync(path.join(first.worktreePath, 'appunti.txt'), 'mai salvato\n')
 
-      const second = prepare('CYAU-11')
+      const second = resume('CYAU-11', first.worktreePath)
 
       expect(sha(second.worktreePath, 'HEAD~1')).toBe(remoteHead)
       expect(fs.readFileSync(path.join(second.worktreePath, 'review-fix.txt'), 'utf8')).toBe('dalla revisione\n')
@@ -1249,7 +1493,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       fs.appendFileSync(path.join(first.repoPath, '.git', 'info', 'exclude'), 'folder/\n')
       fs.mkdirSync(path.join(first.worktreePath, 'folder'))
       fs.writeFileSync(path.join(first.worktreePath, name), 'unsaved')
-      expect(() => prepare('CYAU-11')).toThrow('unsaved file could be replaced')
+      expect(() => resume('CYAU-11', first.worktreePath)).toThrow('unsaved file could be replaced')
       expect(sha(first.worktreePath)).toBe(localHead)
       expect(currentBranch(first.worktreePath)).toBe(BRANCH)
       expect(fs.readFileSync(path.join(first.worktreePath, name), 'utf8')).toBe('unsaved')
@@ -1264,7 +1508,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       for (const name of names) fs.writeFileSync(path.join(dependencies, name), 'installed')
       expect(names.reduce((size, name) => size + 'node_modules/'.length + name.length + 1, 0)).toBeGreaterThan(1024 * 1024)
 
-      prepare('CYAU-11')
+      resume('CYAU-11', first.worktreePath)
 
       expect(sha(first.worktreePath)).toBe(remoteHead)
       expect(currentBranch(first.worktreePath)).toBe(BRANCH)
@@ -1281,7 +1525,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       const note = path.join(first.worktreePath, 'shared/nested/local.txt')
       fs.mkdirSync(path.dirname(note), {recursive: true})
       fs.writeFileSync(note, 'unsaved')
-      prepare('CYAU-11')
+      resume('CYAU-11', first.worktreePath)
       expect(fs.readFileSync(note, 'utf8')).toBe('unsaved')
       expect(fs.readFileSync(path.join(first.worktreePath, 'shared/nested/remote.txt'), 'utf8')).toBe('remote')
       expect(currentBranch(first.worktreePath)).toBe(BRANCH)
@@ -1295,7 +1539,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       fs.mkdirSync(path.dirname(file), {recursive: true})
       fs.writeFileSync(file, 'unsaved')
       const localHead = sha(first.worktreePath)
-      expect(() => prepare('CYAU-11')).toThrow('The local copy remains unchanged.')
+      expect(() => resume('CYAU-11', first.worktreePath)).toThrow('The local copy remains unchanged.')
       expect(sha(first.worktreePath)).toBe(localHead)
       expect(fs.readFileSync(file, 'utf8')).toBe('unsaved')
     })
@@ -1331,7 +1575,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       publishFromElsewhere('remote.txt', 'remote')
       fs.appendFileSync(path.join(first.repoPath, '.git', 'info', 'exclude'), 'temporary.txt\n')
       fs.writeFileSync(path.join(first.worktreePath, 'temporary.txt'), 'unsaved')
-      expect(() => prepare('CYAU-11')).toThrow('temporary.txt')
+      expect(() => resume('CYAU-11', first.worktreePath)).toThrow('temporary.txt')
       expect(sha(first.worktreePath)).toBe(localHead)
       expect(currentBranch(first.worktreePath)).toBe(BRANCH)
       expect(rebaseInProgress(first.worktreePath)).toBe(false)
@@ -1410,7 +1654,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       const remoteHead = publishFromElsewhere('work.txt', 'remote conflict')
       fs.appendFileSync(path.join(first.repoPath, '.git', 'info', 'exclude'), 'notes.txt\n')
       fs.writeFileSync(path.join(first.worktreePath, 'notes.txt'), 'unsaved')
-      prepare('CYAU-11')
+      resume('CYAU-11', first.worktreePath)
       expect(sha(first.worktreePath)).toBe(remoteHead)
       expect(currentBranch(first.worktreePath)).toBe(BRANCH)
       expect(fs.readFileSync(path.join(first.worktreePath, 'notes.txt'), 'utf8')).toBe('unsaved')
@@ -1422,7 +1666,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       publishFromElsewhere('work.txt', 'versione remota\n')
       fs.writeFileSync(path.join(first.worktreePath, 'work.txt'), 'modifica non salvata\n')
 
-      expect(() => prepare('CYAU-11')).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.diverged}))
+      expect(() => resume('CYAU-11', first.worktreePath)).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.diverged}))
       expect(sha(first.worktreePath)).toBe(localHead)
       expect(fs.readFileSync(path.join(first.worktreePath, 'work.txt'), 'utf8')).toBe('modifica non salvata\n')
     })
@@ -1434,7 +1678,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       publishFromElsewhere('work.txt', 'versione remota\n')
       fs.writeFileSync(path.join(first.worktreePath, 'work.txt'), 'modifica non salvata\n')
 
-      expect(() => prepare('CYAU-11')).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.diverged}))
+      expect(() => resume('CYAU-11', first.worktreePath)).toThrowError(expect.objectContaining({code: ErrorCodes.Workspace.diverged}))
       expect(sha(first.worktreePath)).toBe(localHead)
       expect(fs.readFileSync(path.join(first.worktreePath, 'work.txt'), 'utf8')).toBe('modifica non salvata\n')
       expect(spawnSync('git', ['-C', first.worktreePath, 'diff', '--name-only', '--diff-filter=U'], {encoding: 'utf8'}).stdout).toBe('')
@@ -1447,7 +1691,7 @@ describe('prepareWorkspace / defaultWorkspaceGit (real git)', () => {
       const away = path.join(root, 'origin-away')
       fs.renameSync(origin, away)
       try {
-        const second = prepare('CYAU-11')
+        const second = resume('CYAU-11', first.worktreePath)
         expect(sha(second.worktreePath)).toBe(localHead)
       } finally {
         fs.renameSync(away, origin)
@@ -1699,5 +1943,87 @@ describe('removeStaleGitLocks', () => {
 
   it('does nothing outside a git checkout', () => {
     expect(removeStaleGitLocks(path.join(repo, 'missing'))).toEqual([])
+  })
+})
+
+describe('parseBranchHolders', () => {
+  it('returns the folders that have the branch checked out, nothing else', () => {
+    const raw = [
+      'worktree /r/acme/widget\0HEAD aaa\0branch refs/heads/main',
+      'worktree /w/ACME/CYAU-11-1\0HEAD bbb\0branch refs/heads/ticket/CYAU-11',
+      'worktree /w/ACME/CYAU-11\0HEAD ccc\0detached',
+      'worktree /w/ACME/CYAU-110-1\0HEAD ddd\0branch refs/heads/ticket/CYAU-110\0',
+    ].join('\0\0')
+    expect(parseBranchHolders(raw, 'ticket/CYAU-11')).toEqual(['/w/ACME/CYAU-11-1'])
+    expect(parseBranchHolders('', 'ticket/CYAU-11')).toEqual([])
+  })
+})
+
+// CYAU-281 — risk R-4: the branch is never pulled from under a session still working in the previous folder.
+describe('folderHasLiveProcesses', () => {
+  let root: string
+  let folder: string
+  let proc: string
+
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'automator-ws-live-')))
+    folder = path.join(root, 'CYAU-11-1')
+    fs.mkdirSync(path.join(folder, 'src'), {recursive: true})
+    proc = path.join(root, 'proc')
+    fs.mkdirSync(proc)
+  })
+
+  afterEach(() => {
+    fs.rmSync(root, {recursive: true, force: true})
+  })
+
+  // A fake process table: `<pid>/cwd` is a symlink to the working directory, as in /proc.
+  const processIn = (pid: string, cwd: string): void => {
+    fs.mkdirSync(path.join(proc, pid))
+    fs.symlinkSync(cwd, path.join(proc, pid, 'cwd'))
+  }
+
+  it('Linux: a process working in the folder, or below it, makes it in use', () => {
+    processIn('101', root)
+    expect(folderHasLiveProcesses(folder, {platform: 'linux', procRoot: proc})).toBe(false)
+    processIn('102', path.join(folder, 'src'))
+    expect(folderHasLiveProcesses(folder, {platform: 'linux', procRoot: proc})).toBe(true)
+  })
+
+  it('Linux: entries that are not processes, or whose cwd cannot be read, are ignored', () => {
+    fs.mkdirSync(path.join(proc, 'self-info'))
+    fs.mkdirSync(path.join(proc, '103'))
+    expect(folderHasLiveProcesses(folder, {platform: 'linux', procRoot: proc})).toBe(false)
+  })
+
+  it('Linux: an unreadable process table counts as in use (fail-closed)', () => {
+    expect(folderHasLiveProcesses(folder, {platform: 'linux', procRoot: path.join(root, 'missing')})).toBe(true)
+  })
+
+  it('a folder that no longer exists has nobody inside', () => {
+    expect(folderHasLiveProcesses(path.join(root, 'gone'), {platform: 'linux', procRoot: path.join(root, 'missing')})).toBe(false)
+  })
+
+  it('elsewhere: reads the working directories from lsof, fail-closed when it gives nothing', () => {
+    const real = fs.realpathSync(folder)
+    const lsof = (status: number, stdout: string) => vi.fn(() => ({status, stdout, stderr: ''})) as unknown as GitSpawnSync
+    expect(folderHasLiveProcesses(folder, {platform: 'darwin', spawn: lsof(0, `p1\nn/\np2\nn${real}/src\n`)})).toBe(true)
+    expect(folderHasLiveProcesses(folder, {platform: 'darwin', spawn: lsof(0, 'p1\nn/\n')})).toBe(false)
+    expect(folderHasLiveProcesses(folder, {platform: 'darwin', spawn: lsof(1, '')})).toBe(true)
+  })
+
+  it.runIf(process.platform === 'linux')('the real probe sees a live process working in the folder, and not once it ended', async () => {
+    const child = spawn('sleep', ['30'], {cwd: folder, stdio: 'ignore'})
+    try {
+      await new Promise((resolve, reject) => {
+        child.once('spawn', resolve)
+        child.once('error', reject)
+      })
+      expect(folderHasLiveProcesses(folder)).toBe(true)
+    } finally {
+      child.kill('SIGKILL')
+    }
+    if (child.exitCode === null && child.signalCode === null) await new Promise((resolve) => child.once('exit', resolve))
+    expect(folderHasLiveProcesses(folder)).toBe(false)
   })
 })

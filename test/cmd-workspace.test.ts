@@ -9,6 +9,7 @@ import {runCaptured, runExpectingExit} from './helpers/command'
 
 let configDir: string
 let dataDir: string
+let stateDir: string
 let origin: string
 const savedEnv = {...process.env}
 
@@ -47,9 +48,12 @@ function branchOf(dir: string): string {
 beforeEach(() => {
   configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-ws-cfg-'))
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-ws-data-'))
+  // CYAU-281 — the attempt number registry lives in the state directory: never the operator's.
+  stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-ws-state-'))
   origin = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-ws-origin-'))
   process.env.AUTOMATOR_CONFIG_DIR = configDir
   process.env.AUTOMATOR_DATA_DIR = dataDir
+  process.env.AUTOMATOR_STATE_DIR = stateDir
   // Local origin with one commit: offline clone source (passed via --url).
   git(['-C', origin, 'init', '-q', '-b', 'main'])
   fs.writeFileSync(path.join(origin, 'README.md'), '# widget\n')
@@ -62,6 +66,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
   fs.rmSync(configDir, {recursive: true, force: true})
   fs.rmSync(dataDir, {recursive: true, force: true})
+  fs.rmSync(stateDir, {recursive: true, force: true})
   fs.rmSync(origin, {recursive: true, force: true})
 })
 
@@ -102,7 +107,7 @@ describe('workspace command', {timeout: 30_000}, () => {
     const {result, stdout} = await runCaptured(Workspace, ['CYAU', 'CYAU-11', '--url', origin])
 
     const repoPath = path.join(dataDir, 'repositories', 'acme', 'widget')
-    const wtPath = path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11')
+    const wtPath = path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11-1')
     expect((result as {repoAction: string}).repoAction).toBe('clone')
     expect((result as {worktreeAction: string}).worktreeAction).toBe('add')
     expect((result as {worktreePath: string}).worktreePath).toBe(wtPath)
@@ -112,34 +117,54 @@ describe('workspace command', {timeout: 30_000}, () => {
     expect(stdout).toContain('worktree add')
   })
 
-  it('idempotent: rerun reuses repo and worktree, preserves the unintegrated work', async () => {
+  // CYAU-281 — a rerun is a new attempt: a new folder, while the previous one keeps its work untouched.
+  it('rerun: a new attempt folder from the ticket branch, the previous folder keeps its work', async () => {
     saveSecrets({sync: {orgToken: 'cyi_a_x'}, host: {id: 'h1', token: 'cyi_ah_host'}})
     stubManifest([{key: 'CYAU', repo: 'acme/widget'}])
 
     await runCaptured(Workspace, ['CYAU', 'CYAU-11', '--url', origin])
-    const wtPath = path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11')
-    fs.writeFileSync(path.join(wtPath, 'wip.txt'), 'work in progress\n')
+    const firstPath = path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11-1')
+    fs.writeFileSync(path.join(firstPath, 'wip.txt'), 'work in progress\n')
 
     const {result} = await runCaptured(Workspace, ['CYAU', 'CYAU-11', '--url', origin])
 
     expect((result as {repoAction: string}).repoAction).toBe('reuse')
-    expect((result as {worktreeAction: string}).worktreeAction).toBe('reuse')
-    expect(fs.readFileSync(path.join(wtPath, 'wip.txt'), 'utf8')).toBe('work in progress\n')
+    expect((result as {worktreeAction: string}).worktreeAction).toBe('add')
+    expect((result as {worktreePath: string}).worktreePath).toBe(path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11-2'))
+    expect(branchOf(path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11-2'))).toBe('ticket/CYAU-11')
+    expect(fs.readFileSync(path.join(firstPath, 'wip.txt'), 'utf8')).toBe('work in progress\n')
+    expect(branchOf(firstPath)).toBe('HEAD')
   })
 
-  it('--dry-run rejects an existing worktree on the wrong branch without modifying it', async () => {
+  it('--dry-run names the next attempt folder without reserving it or touching the existing ones', async () => {
     saveSecrets({sync: {orgToken: 'cyi_a_x'}, host: {id: 'h1', token: 'cyi_ah_host'}})
     stubManifest([{key: 'CYAU', repo: 'acme/widget'}])
     await runCaptured(Workspace, ['CYAU', 'CYAU-11', '--url', origin])
-    const wtPath = path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11')
-    git(['-C', wtPath, 'switch', '-c', 'ticket/OTHER'])
-    fs.writeFileSync(path.join(wtPath, 'wip.txt'), 'preserva\n')
+    const firstPath = path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11-1')
+    fs.writeFileSync(path.join(firstPath, 'wip.txt'), 'preserva\n')
 
-    const {stderr} = await runExpectingExit(Workspace, ['CYAU', 'CYAU-11', '--url', origin, '--dry-run'], 1)
+    const {result} = await runCaptured(Workspace, ['CYAU', 'CYAU-11', '--url', origin, '--dry-run'])
 
-    expect(stderr).toContain('C409-WORKSPACE-006')
-    expect(branchOf(wtPath)).toBe('ticket/OTHER')
-    expect(fs.readFileSync(path.join(wtPath, 'wip.txt'), 'utf8')).toBe('preserva\n')
+    expect((result as {worktreePath: string}).worktreePath).toBe(path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11-2'))
+    expect((result as {worktreeAction: string}).worktreeAction).toBe('add')
+    expect(fs.existsSync(path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11-2'))).toBe(false)
+    expect(branchOf(firstPath)).toBe('ticket/CYAU-11')
+    expect(fs.readFileSync(path.join(firstPath, 'wip.txt'), 'utf8')).toBe('preserva\n')
+    // Nothing reserved: the real run that follows still gets number 2.
+    const {result: real} = await runCaptured(Workspace, ['CYAU', 'CYAU-11', '--url', origin])
+    expect((real as {worktreePath: string}).worktreePath).toBe(path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11-2'))
+  })
+
+  it('an unreadable attempt registry stops the command with its reason', async () => {
+    saveSecrets({sync: {orgToken: 'cyi_a_x'}, host: {id: 'h1', token: 'cyi_ah_host'}})
+    stubManifest([{key: 'CYAU', repo: 'acme/widget'}])
+    fs.mkdirSync(path.join(stateDir, 'worktree-attempts'), {recursive: true})
+    fs.writeFileSync(path.join(stateDir, 'worktree-attempts', 'CYAU__CYAU-11.json'), 'invalid json')
+
+    const {stderr} = await runExpectingExit(Workspace, ['CYAU', 'CYAU-11', '--url', origin], 1)
+
+    expect(stderr).toContain('C409-WORKSPACE-008')
+    expect(fs.existsSync(path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11-1'))).toBe(false)
   })
 
   it('--dry-run shows the plan without cloning or creating the worktree', async () => {
@@ -162,7 +187,7 @@ describe('workspace command', {timeout: 30_000}, () => {
     const {result} = await runCaptured(Workspace, ['CYAU', 'CYAU-11', '--url', origin, '--branch', 'ticket/custom'])
 
     expect((result as {branch: string}).branch).toBe('ticket/custom')
-    expect(branchOf(path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11'))).toBe('ticket/custom')
+    expect(branchOf(path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11-1'))).toBe('ticket/custom')
   })
 
   it('--json does not print the human-readable lines (prepares and returns the result)', async () => {
@@ -173,7 +198,7 @@ describe('workspace command', {timeout: 30_000}, () => {
 
     expect((result as {repoAction: string}).repoAction).toBe('clone')
     expect(stdout).not.toContain('repository clone:')
-    expect(fs.existsSync(path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11'))).toBe(true)
+    expect(fs.existsSync(path.join(dataDir, 'worktrees', 'CYAU', 'CYAU-11-1'))).toBe(true)
   })
 
   it('--dry-run --json returns the plan without human-readable lines or writes', async () => {

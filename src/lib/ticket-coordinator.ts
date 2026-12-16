@@ -138,6 +138,11 @@ export interface TicketDetail extends TicketContent {
   /** Selected PR threads are user feedback, never votes in automated review arbitration. */
   githubReviewThreads?: string
   /**
+   * CYAU-281 — the text a person confirmed when starting the ticket in draft, already rendered as an untrusted,
+   * delimited note with the authoritative order around it. Missing when the server sends none.
+   */
+  confirmedDraft?: string
+  /**
    * CYAU-297 — the tickets of the same group already approved, already filtered and capped. Untrusted: written by a
    * machine, it reaches the session only inside a delimited block.
    */

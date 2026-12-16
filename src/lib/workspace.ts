@@ -4,6 +4,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import {repositoriesDir, worktreesDir} from './paths'
 import {normalizeGitHubRemote, readGitHubAliases} from './discover'
+import {allocateWorktreeAttempt, peekWorktreeAttempt} from './worktree-attempts'
 import {isTrustedBaseCommit} from './state'
 import {automatorGitIdentityEnv} from './git-identity'
 import {runGuardedGit, TRUSTED_UPLOAD_PACK, type GuardedGitSpawn} from './ticket-repo-guard'
@@ -11,12 +12,12 @@ import {AutomatorError, ErrorCodes} from '../errors/error-codes'
 
 // Management of checkouts and worktrees in an Automator directory (CYAU-11). The automator does NOT work in the
 // operator's personal repositories: it keeps its own checkouts in `repositories/<owner>/<repo>` and an
-// ISOLATED worktree for each ticket in `worktrees/<project>/<ticket>`. The preparation is additive and
-// idempotent: it clones the repo only if missing, adds the worktree only if missing, otherwise REUSES the
-// existing ones. Alignment protects unsaved files before changing the tree. Conflicting committed work is
-// backed up before a guarded reset to the remote; failed safety reads or aborts stop recovery. It prevents
-// nested worktrees (never a worktree inside the repository tree). Pure with respect to git/fs: every command
-// lives behind `WorkspaceGit`, injectable in tests.
+// ISOLATED worktree for each attempt on a ticket in `worktrees/<project>/<ticket>-<attempt>` (CYAU-281). The
+// checkout is cloned only if missing and reused otherwise; every NEW attempt gets a NEW folder, with a number that
+// never comes back, started from the ticket branch with the work already committed. The folder of the previous
+// attempt only lets go of the branch (detached HEAD): its files stay exactly as they were. Only the same attempt
+// resumed (an approved delivery, a phase interrupted by a restart) continues in its recorded folder. Alignment protects unsaved files and backs up
+// conflicting commits before aligning with the remote. Failed safety checks stop recovery.
 
 // Segments that, used as a path component (`path.join(base, seg)`), would climb up or mutate the
 // prototype. The sources (project key, ticket, owner/repo) come from the server or the git remote WITHOUT
@@ -52,9 +53,62 @@ export function repositoryPath(fullName: string, base: string = repositoriesDir(
   return path.join(base, owner, repo)
 }
 
-/** Path of the isolated worktree for a ticket: `<worktreesDir>/<project>/<ticket>`. */
-export function worktreePath(projectKey: string, ticket: string, base: string = worktreesDir()): string {
-  return path.join(base, requireSafe(projectKey, 'project'), requireSafe(ticket, 'ticket'))
+/**
+ * Path of the isolated worktree of a ticket attempt: `<worktreesDir>/<project>/<ticket>-<attempt>`. Without an
+ * attempt, the single folder `<ticket>` of the releases before CYAU-281.
+ */
+export function worktreePath(projectKey: string, ticket: string, base: string = worktreesDir(), attempt?: number): string {
+  const folder = requireSafe(ticket, 'ticket')
+  if (attempt === undefined) return path.join(base, requireSafe(projectKey, 'project'), folder)
+  if (!Number.isSafeInteger(attempt) || attempt < 1) {
+    throw new AutomatorError(ErrorCodes.Workspace.unsafeSegment, `Invalid attempt number: ${attempt}`, 2)
+  }
+  return path.join(base, requireSafe(projectKey, 'project'), `${folder}-${attempt}`)
+}
+
+/**
+ * Which attempt of the ticket a folder is: its number, 0 for the pre-CYAU-281 folder `<ticket>`, null when the
+ * folder is not one of this ticket's under `base` — the only folders an attempt may continue in or take over from.
+ */
+export function ticketWorktreeAttempt(projectKey: string, ticket: string, folder: string, base: string = worktreesDir()): number | null {
+  const parent = path.resolve(base, requireSafe(projectKey, 'project'))
+  const resolved = path.resolve(folder)
+  if (path.dirname(resolved) !== parent && !sameRealPath(path.dirname(resolved), parent)) return null
+  const name = path.basename(resolved)
+  const code = requireSafe(ticket, 'ticket')
+  if (name === code) return 0
+  if (!name.startsWith(`${code}-`)) return null
+  const suffix = name.slice(code.length + 1)
+  return /^[1-9]\d*$/.test(suffix) && Number.isSafeInteger(Number(suffix)) ? Number(suffix) : null
+}
+
+/** Git reports folders by their real path, which may differ from a base reached through a symlink. */
+function sameRealPath(left: string, right: string): boolean {
+  try {
+    return fs.realpathSync(left) === fs.realpathSync(right)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The folder of the ticket's LATEST attempt on disk (CYAU-281), for the manual commands that used to derive it from
+ * the code alone. No numbered folder → the pre-CYAU-281 `<ticket>` path, as before.
+ */
+export function latestTicketWorktree(projectKey: string, ticket: string, base: string = worktreesDir()): string {
+  const parent = path.join(base, requireSafe(projectKey, 'project'))
+  let entries: string[]
+  try {
+    entries = fs.readdirSync(parent)
+  } catch {
+    entries = []
+  }
+  let latest = 0
+  for (const entry of entries) {
+    const attempt = ticketWorktreeAttempt(projectKey, ticket, path.join(parent, entry), base)
+    if (attempt !== null && attempt > latest) latest = attempt
+  }
+  return worktreePath(projectKey, ticket, base, latest > 0 ? latest : undefined)
 }
 
 /** Worktree branch for a ticket: `ticket/<ticket>` (consistent with the guard-branch-push guardrail). */
@@ -125,15 +179,20 @@ export interface WorkspacePlan {
 /**
  * Decides the plan from the observed state: clones the repo if missing / reuses if already a checkout; adds the worktree
  * if missing / reuses if already present. A path OCCUPIED by something that is not a git checkout is an error: it
- * is not overwritten (it could contain the operator's work). Pure and deterministic.
+ * is not overwritten (it could contain the operator's work). A `fresh` folder — a new attempt (CYAU-281) — is never
+ * reused: anything already there belongs to another attempt. Pure and deterministic.
  */
-export function planWorkspace(state: WorkspaceState): WorkspacePlan {
+export function planWorkspace(state: WorkspaceState, fresh = false): WorkspacePlan {
   if (state.repoExists && !state.repoIsGit) {
     throw new AutomatorError(ErrorCodes.Workspace.occupied, 'Il path del repository è occupato da una directory non-git: non la sovrascrivo', 1)
   }
 
   if (state.worktreeExists && !state.worktreeIsGit) {
     throw new AutomatorError(ErrorCodes.Workspace.occupied, 'Il path del worktree è occupato da una directory non-git: non la sovrascrivo', 1)
+  }
+
+  if (fresh && state.worktreeExists) {
+    throw new AutomatorError(ErrorCodes.Workspace.occupied, 'The new attempt folder already exists and cannot be reused', 1)
   }
 
   return {
@@ -178,6 +237,17 @@ export interface WorkspaceGit {
   worktreeInfo(repoDir: string, worktreeDir: string): {branch: string | null; detached: boolean} | null
   /** Current symbolic branch; null for detached HEAD or error. */
   currentBranch(worktreeDir: string): string | null
+  /** Folders registered in the repository that have `branch` checked out (git allows one at a time). */
+  branchHolders(repoDir: string, branch: string): string[]
+  /**
+   * Whether a live process works inside `dir` (its working directory is there): a session, or the VM client that
+   * runs one. Fail-closed: when it cannot be told, the folder counts as in use.
+   */
+  folderInUse(dir: string): boolean
+  /** Moves the folder off its branch to a detached HEAD on the same commit: files, index and changes stay as they are. */
+  detachWorktree(worktreeDir: string): void
+  /** Forgets the registrations of worktree folders that no longer exist on disk (metadata only). */
+  pruneWorktrees(repoDir: string): void
   /**
    * Writes a key in the repository's LOCAL config (`.git/config`). Used for the settings that
    * must survive into the agent session, where `GIT_CONFIG_GLOBAL` is emptied (executor.ts) and
@@ -207,6 +277,12 @@ export interface PrepareInput {
   worktreesBase?: string // override of the worktrees base (test)
   githubHosts?: ReadonlySet<string> // already resolved GitHub SSH aliases (test/integration)
   /**
+   * CYAU-281 — an existing folder of this ticket to CONTINUE in: the same attempt resumed, and every check after
+   * the preparation. Missing = a NEW attempt, in a new folder with the next number of the ticket.
+   */
+  worktree?: string
+  attemptsDir?: string // override of the attempt number registry (test)
+  /**
    * CYAU-311 — the trusted base ref (`origin/<default>`): when given, the server is asked for its commit after the
    * fetch, and a new ticket branch starts from a confirmed commit instead of the local ref.
    */
@@ -228,10 +304,40 @@ export interface PrepareResult {
   confirmedBase?: string | null
 }
 
-/** Inspects and validates what would be reused, without creating, resetting or cleaning any path. */
+/**
+ * The folder an input points at (CYAU-281): the recorded one to continue in, or the next attempt's — only looked at
+ * (`reserve` false: inspection, dry run) or reserved in the ticket's registry (`reserve` true: preparation).
+ */
+function attemptFolder(input: PrepareInput, git: WorkspaceGit, reserve: boolean): {path: string; fresh: boolean} {
+  const base = input.worktreesBase ?? worktreesDir()
+  if (input.worktree !== undefined) {
+    if (ticketWorktreeAttempt(input.projectKey, input.ticket, input.worktree, base) === null) {
+      throw new AutomatorError(
+        ErrorCodes.Workspace.mismatch,
+        `Cannot resume ${input.ticket} outside its own worktree`,
+        1,
+      )
+    }
+
+    return {path: path.resolve(input.worktree), fresh: false}
+  }
+
+  // A number whose folder is already on disk is skipped: whatever is there belongs to another attempt.
+  const taken = (attempt: number): boolean => git.exists(worktreePath(input.projectKey, input.ticket, base, attempt))
+  const attempt = reserve
+    ? allocateWorktreeAttempt(input.projectKey, input.ticket, taken, input.attemptsDir)
+    : peekWorktreeAttempt(input.projectKey, input.ticket, taken, input.attemptsDir)
+  return {path: worktreePath(input.projectKey, input.ticket, base, attempt), fresh: true}
+}
+
+/** Inspects and validates what would be done, without creating, resetting or cleaning any path. */
 export function inspectWorkspace(input: PrepareInput, git: WorkspaceGit = defaultWorkspaceGit()): PrepareResult {
+  return inspectFolder(input, git, attemptFolder(input, git, false))
+}
+
+function inspectFolder(input: PrepareInput, git: WorkspaceGit, folder: {path: string; fresh: boolean}): PrepareResult {
   const repoPath = repositoryPath(input.fullName, input.reposBase)
-  const wtPath = worktreePath(input.projectKey, input.ticket, input.worktreesBase)
+  const wtPath = folder.path
   const branch = input.branch ?? ticketBranch(input.ticket)
 
   if (isNested(repoPath, wtPath)) {
@@ -243,7 +349,12 @@ export function inspectWorkspace(input: PrepareInput, git: WorkspaceGit = defaul
     repoIsGit: git.isGitCheckout(repoPath),
     worktreeExists: git.exists(wtPath),
     worktreeIsGit: git.isGitCheckout(wtPath),
-  })
+  }, folder.fresh)
+
+  if (!folder.fresh && plan.worktreeAction === 'add') {
+    // Continuing means the same attempt: its folder must still be there, never silently recreated.
+    throw new AutomatorError(ErrorCodes.Workspace.mismatch, `Cannot resume because the recorded worktree no longer exists`, 1)
+  }
 
   if (plan.repoAction === 'reuse') {
     const remote = git.remoteUrl(repoPath)
@@ -273,13 +384,13 @@ export function inspectWorkspace(input: PrepareInput, git: WorkspaceGit = defaul
 }
 
 /**
- * Prepares (idempotently) the managed checkout and the isolated worktree for a ticket. Clones the repo only if
- * missing, adds the worktree only if missing; otherwise reuses. Never deletes work: on reuse only the sandbox
- * leftovers go (`removeSandboxPlaceholders`, CYAU-367). Rejects layouts in
- * which worktree and repository nest. Returns the ready paths and what was done.
+ * Prepares the managed checkout and the isolated worktree of a ticket attempt. Clones the repo only if missing.
+ * Without `worktree` it reserves the next attempt number and creates its NEW folder (CYAU-281); with it, it
+ * continues in that existing folder. Only sandbox placeholders are cleared on reuse. Rejects layouts in which worktree and repository
+ * nest. Returns the ready paths and what was done.
  */
 export function prepareWorkspace(input: PrepareInput, git: WorkspaceGit = defaultWorkspaceGit()): PrepareResult {
-  const inspected = inspectWorkspace(input, git)
+  const inspected = inspectFolder(input, git, attemptFolder(input, git, true))
   const {repoPath, worktreePath: wtPath, branch} = inspected
 
   if (inspected.repoAction === 'clone') git.clone(input.url ?? cloneUrl(input.fullName), repoPath)
@@ -291,7 +402,7 @@ export function prepareWorkspace(input: PrepareInput, git: WorkspaceGit = defaul
     const startPoint = input.base === undefined
       ? undefined
       : () => trustedStartPoint(input.pinnedBase, confirmedBase ?? null, repoPath)
-    createTicketWorktree(repoPath, wtPath, branch, git, startPoint)
+    createTicketWorktree(repoPath, wtPath, branch, git, {projectKey: input.projectKey, ticket: input.ticket, base: input.worktreesBase ?? worktreesDir()}, startPoint)
   }
   // CYAU-367 — a resumed worktree may hold the sandbox leftovers of earlier rounds: the agent starts without them.
   if (inspected.worktreeAction === 'reuse') removeSandboxPlaceholders(wtPath)
@@ -380,11 +491,14 @@ function createTicketWorktree(
   wtPath: string,
   branch: string,
   git: WorkspaceGit,
+  owner: {projectKey: string; ticket: string; base: string},
   trustedStart?: () => string,
 ): void {
   const createBranch = !git.hasBranch(repoPath, branch)
   if (!createBranch) {
-    // The branch already exists (resumed work): the starting point does not apply, the alignment follows.
+    // The branch already exists (a previous attempt): the new folder starts from it, with the work committed on it.
+    // The starting point does not apply, the alignment follows.
+    releaseBranch(repoPath, branch, git, owner)
     git.addWorktree(repoPath, wtPath, branch, false)
     return
   }
@@ -400,6 +514,102 @@ function createTicketWorktree(
   }
 
   git.addWorktree(repoPath, wtPath, branch, true, startPoint)
+}
+
+/**
+ * Git lets a branch live in one folder at a time, and the ticket branch stays one (the pull request is tied to it).
+ * The folders of previous attempts therefore let go of it — detached HEAD on the same commit — and keep every file,
+ * committed or not, exactly as it was (CYAU-281). Everything is checked before anything moves: a folder that is
+ * not this ticket's is not touched, and one where a session still works stops the new attempt instead of pulling
+ * the branch from under it.
+ */
+function releaseBranch(
+  repoPath: string,
+  branch: string,
+  git: WorkspaceGit,
+  owner: {projectKey: string; ticket: string; base: string},
+): void {
+  // The new folder does not exist yet: if git still lists it, it is a stale registration, forgotten below.
+  const holders = git.branchHolders(repoPath, branch)
+  const present = holders.filter((holder) => git.exists(holder))
+  for (const holder of present) {
+    if (ticketWorktreeAttempt(owner.projectKey, owner.ticket, holder, owner.base) === null) {
+      throw new AutomatorError(
+        ErrorCodes.Workspace.mismatch,
+        `Branch ${branch} is in use outside this ticket workspace`,
+        1,
+      )
+    }
+
+    if (git.folderInUse(holder)) {
+      throw new AutomatorError(
+        ErrorCodes.Workspace.busy,
+        `Branch ${branch} is still in use by another session`,
+        1,
+      )
+    }
+  }
+
+  // A folder deleted by hand stays registered and would keep the branch: only its registration is forgotten.
+  if (present.length < holders.length) git.pruneWorktrees(repoPath)
+  for (const holder of present) git.detachWorktree(holder)
+}
+
+function isInside(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child)
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))
+}
+
+export interface FolderProbeOptions {
+  platform?: NodeJS.Platform
+  /** Root of the process table on Linux (test). */
+  procRoot?: string
+  spawn?: GitSpawnSync
+}
+
+/**
+ * Whether a live process has its working directory inside `dir` (CYAU-281). Agent sessions run there, and with VM
+ * containment the host-side client that runs them does too. On Linux the process table is read directly; elsewhere
+ * `lsof` lists the working directories. Fail-closed: a table that cannot be read counts as "in use", because the
+ * cost of a wrong "free" is a session losing its branch. A folder that no longer exists has nobody inside.
+ */
+export function folderHasLiveProcesses(dir: string, options: FolderProbeOptions = {}): boolean {
+  let target: string
+  try {
+    target = fs.realpathSync(dir)
+  } catch {
+    return false
+  }
+
+  if ((options.platform ?? process.platform) === 'linux') {
+    const procRoot = options.procRoot ?? '/proc'
+    let entries: string[]
+    try {
+      entries = fs.readdirSync(procRoot)
+    } catch {
+      return true
+    }
+
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue
+      let cwd: string
+      try {
+        cwd = fs.readlinkSync(path.join(procRoot, entry, 'cwd'))
+      } catch {
+        continue // ended in the meantime, or another user's process: not a session of ours
+      }
+
+      if (isInside(target, cwd.replace(/ \(deleted\)$/, ''))) return true
+    }
+
+    return false
+  }
+
+  const spawn = options.spawn ?? (spawnSync as unknown as GitSpawnSync)
+  const listed = spawn('lsof', ['-n', '-P', '-w', '-d', 'cwd', '-F', 'n'], {encoding: 'utf8', env: process.env, timeout: GIT_TIMEOUT_MS})
+  const stdout = listed.stdout ?? ''
+  if (listed.status !== 0 && stdout.trim() === '') return true
+  return stdout.split('\n').some((line) => line.startsWith('n') && isInside(target, line.slice(1)))
 }
 
 /**
@@ -657,6 +867,17 @@ function parseWorktreeInfo(raw: string, expectedPath: string): {branch: string |
   return null
 }
 
+/** Folders of `worktree list --porcelain -z` that have `branch` checked out. */
+export function parseBranchHolders(raw: string, branch: string): string[] {
+  const holders: string[] = []
+  for (const record of raw.split('\0\0')) {
+    const fields = record.split('\0')
+    const worktree = fields.find((field) => field.startsWith('worktree '))?.slice('worktree '.length)
+    if (worktree !== undefined && fields.includes(`branch refs/heads/${branch}`)) holders.push(worktree)
+  }
+  return holders
+}
+
 /**
  * Real git/fs probes (node:fs + git via spawnSync, argv array = no shell). A checkout is one if it has
  * `.git` (a directory in the clone, a file in worktrees). clone/addWorktree create the parent dirs and throw
@@ -888,6 +1109,23 @@ export function defaultWorkspaceGit(
       const result = runGit(worktreeDir, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
       const branch = result.stdout.trim()
       return result.ok && branch.length > 0 ? branch : null
+    },
+    branchHolders(repoDir, branch) {
+      const result = runGit(repoDir, ['worktree', 'list', '--porcelain', '-z'])
+      if (!result.ok) throw new AutomatorError(ErrorCodes.Workspace.gitFailed, `git worktree list failed`, 1)
+      return parseBranchHolders(result.stdout, branch)
+    },
+    folderInUse(dir) {
+      return folderHasLiveProcesses(dir, {spawn})
+    },
+    detachWorktree(worktreeDir) {
+      // Same commit, so git never needs to touch a file: uncommitted changes and untracked files stay where they are.
+      const r = runGit(worktreeDir, ['checkout', '--detach', '--quiet'])
+      if (!r.ok) throw new AutomatorError(ErrorCodes.Workspace.gitFailed, `Could not detach the previous worktree`, 1)
+    },
+    pruneWorktrees(repoDir) {
+      const r = runGit(repoDir, ['worktree', 'prune'])
+      if (!r.ok) throw new AutomatorError(ErrorCodes.Workspace.gitFailed, `Could not prune stale worktree metadata`, 1)
     },
     setLocalConfig(repoDir, key, value) {
       runGit(repoDir, ['config', '--local', key, value])

@@ -13,19 +13,19 @@ import {AutomatorError, ErrorCodes} from '../errors/error-codes'
 
 export default class Workspace extends BaseCommand {
   static description =
-    'Prepara il checkout gestito (repositories/<owner>/<repo>) e un worktree isolato per il ticket (worktrees/<project>/<ticket>), separati dai repository personali. Idempotente: clona/aggiunge solo se manca, riusa e preserva il lavoro esistente'
+    'Prepare the managed checkout and a new numbered worktree for this attempt, separate from personal repositories.'
 
   static examples = ['<%= config.bin %> workspace CYAU CYAU-11', '<%= config.bin %> workspace CYAU CYAU-11 --dry-run --json']
 
   static args = {
     project: Args.string({description: 'project-key CloseYourIt (deve avere un repository GitHub associato)', required: true}),
-    ticket: Args.string({description: 'codice del ticket (es. CYAU-11) → worktree isolato + branch ticket/<ticket>', required: true}),
+    ticket: Args.string({description: 'Ticket code (e.g. CYAU-11) for a fresh attempt worktree and branch ticket/<ticket>', required: true}),
   }
 
   static flags = {
     url: Flags.string({description: 'URL git da clonare (default: https://github.com/<owner>/<repo>.git)'}),
     branch: Flags.string({description: 'branch del worktree (default: ticket/<ticket>)'}),
-    'dry-run': Flags.boolean({description: 'Mostra il piano senza clonare né creare il worktree'}),
+    'dry-run': Flags.boolean({description: 'Preview the plan and next attempt folder without cloning or creating the worktree'}),
   }
 
   async run(): Promise<unknown> {

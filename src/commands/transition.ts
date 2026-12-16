@@ -3,7 +3,7 @@ import {BaseCommand} from '../base'
 import {defaultCheckpointGit, deriveCheckpoint} from '../lib/checkpoint'
 import {isRunPhase, latestRunPhase, planTransition, RUN_PHASES, type TransitionPlan} from '../lib/state-machine'
 import {checkpointPublicationAt, type Checkpoint, mutateRunAtomically, readRun, recordCheckpoint, runPath, type RunStatus} from '../lib/state'
-import {worktreePath} from '../lib/workspace'
+import {latestTicketWorktree} from '../lib/workspace'
 import {AutomatorError, ErrorCodes} from '../errors/error-codes'
 
 const OUTCOMES = ['success', 'failure', 'timeout', 'skipped'] as const
@@ -27,7 +27,7 @@ export default class Transition extends BaseCommand {
     ticket: Flags.string({description: 'codice del ticket lavorato (es. CYAU-16)'}),
     repository: Flags.string({description: 'repository della lavorazione, owner/repo'}),
     runtime: Flags.string({description: 'runtime che lavora la lavorazione (es. claude, codex) → mostrato nella dashboard (CYAU-31)'}),
-    project: Flags.string({description: 'project-key per derivare il worktree gestito (worktrees/<project>/<ticket>); richiede --ticket'}),
+    project: Flags.string({description: 'Project key for the latest managed attempt worktree (worktrees/<project>/<ticket>-<n>). Requires --ticket.'}),
     worktree: Flags.string({description: 'path del worktree della lavorazione, sondato per branch/commit (opzionale)'}),
     commit: Flags.string({description: 'commit da registrare (default: HEAD del worktree, se presente)'}),
     artifact: Flags.string({description: 'artefatto prodotto dalla fase (ripetibile)', multiple: true}),
@@ -166,12 +166,12 @@ function planFields(plan: TransitionPlan): TransitionPlan {
 }
 
 /**
- * The worktree to snapshot: explicit (--worktree) or derived from the managed layout (--project + --ticket).
+ * The worktree to snapshot: explicit (--worktree) or the ticket's latest attempt folder (--project + --ticket, CYAU-281).
  * OPTIONAL (unlike `checkpoint`): a state transition can happen even without a checkout to
  * probe → null, and the checkpoint records only the state fields.
  */
 function resolveWorktree(flags: {worktree?: string; project?: string; ticket?: string}): string | null {
   if (flags.worktree) return flags.worktree
-  if (flags.project && flags.ticket) return worktreePath(flags.project, flags.ticket)
+  if (flags.project && flags.ticket) return latestTicketWorktree(flags.project, flags.ticket)
   return null
 }

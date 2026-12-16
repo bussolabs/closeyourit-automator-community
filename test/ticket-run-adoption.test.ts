@@ -15,6 +15,11 @@ import {ticketBranch, worktreePath, type PrepareResult} from '../src/lib/workspa
 
 const directories: string[] = []
 
+/** Accepts only the given folder, as it is on disk. */
+function sameFolder(expected: string): (worktree: string) => boolean {
+  return (worktree) => fs.realpathSync(worktree) === fs.realpathSync(expected)
+}
+
 function temporaryDirectory(): string {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'automator-run-adoption-'))
   directories.push(directory)
@@ -125,7 +130,8 @@ describe('crash-safe adoption of an in_review delivery', () => {
     const root = temporaryDirectory()
     const runsBase = path.join(root, 'runs')
     const worktreesBase = path.join(root, 'worktrees')
-    const expectedWorktree = worktreePath('CYAU', 'CYAU-37', worktreesBase)
+    // CYAU-281 — the delivery was produced in the folder of attempt 3: its resume continues there.
+    const expectedWorktree = worktreePath('CYAU', 'CYAU-37', worktreesBase, 3)
     fs.mkdirSync(expectedWorktree, {recursive: true})
     const ids = ['run-1', 'run-2']
     const requests: string[] = []
@@ -179,10 +185,11 @@ describe('crash-safe adoption of an in_review delivery', () => {
     }
     const resolveReviewDiff = vi.fn(async () => ({...snapshot, diff: 'diff'}))
     const effects = {push: 0, pr: 0, link: 0, status: 0, publish: 0, attest: 0}
+    const prepareWorkspace = vi.fn(() => workspace)
     const cycle = makeTicketCycleProvider({
       runsBase,
       loadGateAtRef: () => null,
-      prepareWorkspace: () => workspace,
+      prepareWorkspace,
       inspectWorkspace: () => workspace,
       checkpointGit: {currentBranch: () => workspace.branch, headCommit: () => 'd'.repeat(40), isDirty: () => false},
       resolveReviewDiff,
@@ -202,6 +209,9 @@ describe('crash-safe adoption of an in_review delivery', () => {
       runId: 'run-2', project: 'CYAU', ticket: 'CYAU-37', repository: 'closeyourit/automator',
       runtime: 'codex', base: 'origin/main', requirements: 'delivery recovery',
     })
+    // Same attempt, same folder: the recorded one is continued, no new folder is asked for.
+    expect(prepareWorkspace).toHaveBeenCalledTimes(1)
+    expect(prepareWorkspace.mock.calls[0]).toEqual([expect.objectContaining({worktree: expectedWorktree})])
     await expect(lifecycle.resumeAfterInterruption?.()).resolves.toMatchObject({runStatus: 'success'})
     // CYAU-174 — the fake probe still OFFERS `setCyiStatus`: zero calls is the proof that not even the
     // delivery adopted after a crash touches the status. The server writes it.
@@ -226,7 +236,7 @@ describe('crash-safe adoption of an in_review delivery', () => {
 
     expect(adoptRecoverableTicketRun({
       runId: 'next', ticket: 'CYAU-37', repository: 'closeyourit/automator',
-      expectedBranch: 'ticket/CYAU-37', expectedWorktree: worktree, runsBase,
+      expectedBranch: 'ticket/CYAU-37', acceptsWorktree: sameFolder(worktree), runsBase,
     })).toEqual({outcome: 'adopted', sourceRunId: 'old'})
     expect(readRun(runPath('next', runsBase)).run?.trusted_base).toBeUndefined()
   })
@@ -241,7 +251,7 @@ describe('crash-safe adoption of an in_review delivery', () => {
 
     expect(adoptRecoverableTicketRun({
       runId: 'next', ticket: 'CYAU-37', repository: 'closeyourit/automator',
-      expectedBranch: 'ticket/CYAU-37', expectedWorktree: worktree, runsBase,
+      expectedBranch: 'ticket/CYAU-37', acceptsWorktree: sameFolder(worktree), runsBase,
     })).toEqual({outcome: 'adopted', sourceRunId: 'old'})
     expect(readRun(runPath('old', runsBase)).run?.adopted_from).toBeUndefined()
 
@@ -249,13 +259,13 @@ describe('crash-safe adoption of an in_review delivery', () => {
     // resolver must follow the lineage and choose exclusively the `next` leaf.
     expect(adoptRecoverableTicketRun({
       runId: 'third', ticket: 'CYAU-37', repository: 'closeyourit/automator',
-      expectedBranch: 'ticket/CYAU-37', expectedWorktree: worktree, runsBase,
+      expectedBranch: 'ticket/CYAU-37', acceptsWorktree: sameFolder(worktree), runsBase,
     })).toEqual({outcome: 'adopted', sourceRunId: 'next'})
 
     saveRun(runPath('fork', runsBase), inReviewRun('fork', worktree, 'old'))
     expect(() => adoptRecoverableTicketRun({
       runId: 'fourth', ticket: 'CYAU-37', repository: 'closeyourit/automator',
-      expectedBranch: 'ticket/CYAU-37', expectedWorktree: worktree, runsBase,
+      expectedBranch: 'ticket/CYAU-37', acceptsWorktree: sameFolder(worktree), runsBase,
     })).toThrow(/biforcata|ambigua/i)
   })
 
@@ -266,7 +276,7 @@ describe('crash-safe adoption of an in_review delivery', () => {
     fs.mkdirSync(worktree, {recursive: true})
     expect(adoptRecoverableTicketRun({
       runId: 'new', ticket: 'CYAU-37', repository: 'closeyourit/automator',
-      expectedBranch: 'ticket/CYAU-37', expectedWorktree: worktree, runsBase,
+      expectedBranch: 'ticket/CYAU-37', acceptsWorktree: sameFolder(worktree), runsBase,
     })).toEqual({outcome: 'none', sourceRunId: null})
     expect(fs.existsSync(runPath('new', runsBase))).toBe(false)
 
@@ -274,7 +284,7 @@ describe('crash-safe adoption of an in_review delivery', () => {
     saveRun(runPath('same', runsBase), inReviewRun('same', worktree))
     expect(adoptRecoverableTicketRun({
       runId: 'same', ticket: 'CYAU-37', repository: 'closeyourit/automator',
-      expectedBranch: 'ticket/CYAU-37', expectedWorktree: worktree, runsBase,
+      expectedBranch: 'ticket/CYAU-37', acceptsWorktree: sameFolder(worktree), runsBase,
     })).toEqual({outcome: 'reused', sourceRunId: 'same'})
   })
 
@@ -352,7 +362,7 @@ describe('crash-safe adoption of an in_review delivery', () => {
       const expectedWorktree = fixture.wrongWorktree ? path.join(root, 'missing') : worktree
       expect(() => adoptRecoverableTicketRun({
         runId: 'new', ticket: 'CYAU-37', repository: 'closeyourit/automator',
-        expectedBranch: 'ticket/CYAU-37', expectedWorktree, runsBase,
+        expectedBranch: 'ticket/CYAU-37', acceptsWorktree: sameFolder(expectedWorktree), runsBase,
       }), fixture.name).toThrow(fixture.expected)
     }
   })
@@ -367,7 +377,7 @@ describe('crash-safe adoption of an in_review delivery', () => {
     saveRun(runPath('two', runsBase), inReviewRun('two', worktree))
     expect(() => adoptRecoverableTicketRun({
       runId: 'new', ticket: 'CYAU-37', repository: 'closeyourit/automator',
-      expectedBranch: 'ticket/CYAU-37', expectedWorktree: worktree, runsBase,
+      expectedBranch: 'ticket/CYAU-37', acceptsWorktree: sameFolder(worktree), runsBase,
     })).toThrow(/più run|ambigua/i)
 
     fs.rmSync(runPath('two', runsBase))
@@ -376,14 +386,14 @@ describe('crash-safe adoption of an in_review delivery', () => {
     saveRun(runPath('new', runsBase), occupied)
     expect(() => adoptRecoverableTicketRun({
       runId: 'new', ticket: 'CYAU-37', repository: 'closeyourit/automator',
-      expectedBranch: 'ticket/CYAU-37', expectedWorktree: worktree, runsBase,
+      expectedBranch: 'ticket/CYAU-37', acceptsWorktree: sameFolder(worktree), runsBase,
     })).toThrow(/stato incompatibile/i)
   })
 
   it('rejects a hostile destination run-id before reading the state', () => {
     expect(() => adoptRecoverableTicketRun({
       runId: '../escape', ticket: 'CYAU-37', repository: 'closeyourit/automator',
-      expectedBranch: 'ticket/CYAU-37', expectedWorktree: '/tmp',
+      expectedBranch: 'ticket/CYAU-37', acceptsWorktree: () => true,
     })).toThrow(/run-id.*non valido/i)
   })
 
@@ -399,7 +409,7 @@ describe('crash-safe adoption of an in_review delivery', () => {
     fs.mkdirSync(path.join(runsBase, 'directory.json'))
     expect(adoptRecoverableTicketRun({
       runId: 'fresh', ticket: 'CYAU-37', repository: 'closeyourit/automator',
-      expectedBranch: 'ticket/CYAU-37', expectedWorktree: worktree, runsBase,
+      expectedBranch: 'ticket/CYAU-37', acceptsWorktree: sameFolder(worktree), runsBase,
     })).toEqual({outcome: 'none', sourceRunId: null})
   })
 
@@ -437,7 +447,7 @@ describe('crash-safe adoption of an in_review delivery', () => {
       fs.writeFileSync(runPath('child', runsBase), JSON.stringify(raw))
       expect(() => adoptRecoverableTicketRun({
         runId: 'new', ticket: 'CYAU-37', repository: 'closeyourit/automator',
-        expectedBranch: 'ticket/CYAU-37', expectedWorktree: worktree, runsBase,
+        expectedBranch: 'ticket/CYAU-37', acceptsWorktree: sameFolder(worktree), runsBase,
       }), name).toThrow(/corrotto/i)
     }
   })
@@ -457,7 +467,7 @@ describe('crash-safe adoption of an in_review delivery', () => {
 
     expect(adoptRecoverableTicketRun({
       runId: 'new', ticket: 'CYAU-37', repository: 'closeyourit/automator',
-      expectedBranch: 'ticket/CYAU-37', expectedWorktree: worktree, runsBase,
+      expectedBranch: 'ticket/CYAU-37', acceptsWorktree: sameFolder(worktree), runsBase,
     })).toEqual({outcome: 'adopted', sourceRunId: 'candidate'})
   })
 })

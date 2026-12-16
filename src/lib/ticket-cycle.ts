@@ -88,9 +88,13 @@ import {
   inspectWorkspace,
   prepareWorkspace,
   removeSandboxPlaceholders,
+  ticketWorktreeAttempt,
   type PrepareInput,
   type PrepareResult,
 } from './workspace'
+import {interruptedConversationFolder} from './agent-conversation'
+import {agentConversationsDir, worktreesDir} from './paths'
+
 
 /**
  * Minimum policy of the installed automator: the worktree can declare it in YAML, but not weaken it. Since the
@@ -136,6 +140,11 @@ export interface TicketCycleInput {
   ticket: string
   repository: string
   runtime: string
+  /**
+   * CYAU-281 — the workflow phase this run works on, from the lease. With it, a phase a restart interrupted continues
+   * in its folder (see `interruptedPhaseWorktree`); missing = no such continuation.
+   */
+  phase?: string
   /** Trusted ref of the project's base branch (normally origin/<default_branch>). */
   base: string
   /** Requirements acquired from the ticket; they are redacted before the reviewer prompt. */
@@ -278,6 +287,8 @@ export interface TicketCycleOptions {
   now?: () => Date
   prepareWorkspace?: (input: PrepareInput) => PrepareResult
   inspectWorkspace?: (input: PrepareInput) => PrepareResult
+  /** CYAU-281 — the folder of a phase a restart interrupted, to continue in it; default `interruptedPhaseWorktree`. */
+  interruptedWorktree?: (input: TicketCycleInput) => string | null
   /** CYAU-250 — installs the base ref's pinned tools outside the sandbox; never throws. */
   provisionTools?: (repoPath: string, ref: string, signal?: AbortSignal, cwd?: string) => Promise<ToolsOutcome>
   prepareRepository?: (input: RepositorySetupInput) => Promise<void>
@@ -356,6 +367,29 @@ function assertRunIdentity(run: RunRecord | null, input: TicketCycleInput): void
     (run?.repository && run.repository.toLowerCase() !== input.repository.toLowerCase())) {
     throw new Error(`identità della run ${input.runId} non corrisponde al ticket/repository richiesto`)
   }
+}
+
+/** Workspace stops whose own reason must reach the log: the generic one would send people looking in the wrong place. */
+export function isWorkspaceStopWithReason(error: unknown): error is AutomatorError {
+  const codes: string[] = [ErrorCodes.Workspace.diverged, ErrorCodes.Workspace.untrustedBase, ErrorCodes.Workspace.attemptsUnreadable, ErrorCodes.Workspace.busy]
+  return error instanceof AutomatorError && codes.includes(error.code)
+}
+
+/**
+ * CYAU-281 — the folder of a phase a restart interrupted, read from the conversation registry (CYAU-285): only a
+ * folder of this ticket that is still on disk. The entry exists only while a phase session runs — it is removed when
+ * the phase ends — so a leftover one means the session was cut short, and its conversation lives in that folder.
+ */
+export function interruptedPhaseWorktree(
+  input: Pick<TicketCycleInput, 'project' | 'ticket' | 'phase'>,
+  conversationsDir: string = agentConversationsDir(),
+  worktreesBase: string = worktreesDir(),
+  now: Date = new Date(),
+): string | null {
+  if (!input.phase) return null
+  const folder = interruptedConversationFolder(conversationsDir, input.ticket, input.phase, now)
+  if (!folder || ticketWorktreeAttempt(input.project, input.ticket, folder, worktreesBase) === null) return null
+  return fs.existsSync(folder) ? folder : null
 }
 
 function assertVerifiedWorkspace(prepared: PrepareResult, verified: PrepareResult): void {
@@ -556,6 +590,7 @@ function snapshotIdentity(snapshot: ResolvedReviewDiff) {
 export function makeTicketCycleProvider(options: TicketCycleOptions = {}): TicketCycleProvider {
   const prepare = options.prepareWorkspace ?? prepareWorkspace
   const inspect = options.inspectWorkspace ?? inspectWorkspace
+  const interruptedWorktree = options.interruptedWorktree ?? ((input: TicketCycleInput) => interruptedPhaseWorktree(input))
   const provisionTools = options.provisionTools ?? ((repoPath: string, ref: string, signal?: AbortSignal, cwd?: string) => provisionRepoTools(repoPath, ref, {signal, cwd}))
   const git = options.checkpointGit ?? defaultCheckpointGit()
   const now = options.now ?? (() => new Date())
@@ -607,7 +642,7 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
       // after green gate + approved review. Its presence enables recovery from `in_review`.
       const deliveryOptions = typeof options.delivery === 'function' ? options.delivery(input) : options.delivery
       const file = runPath(input.runId, options.runsBase)
-      const workspaceInput: PrepareInput = {
+      let workspaceInput: PrepareInput = {
         fullName: input.repository,
         projectKey: input.project,
         ticket: input.ticket,
@@ -671,6 +706,16 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
         return phase
       }
 
+      const recordedWorktree = (): string | null => {
+        let worktree: string | null = null
+        mutateRunAtomically(file, stamp(now()), (run) => {
+          assertRunIdentity(run, input)
+          worktree = [...(run?.checkpoints ?? [])].reverse().find((checkpoint) => checkpoint.worktree !== null)?.worktree ?? null
+          return {value: undefined}
+        })
+        return worktree
+      }
+
       const initial = currentPhase()
       if (initial === null) move('validating')
       else if (!['validating', 'ready', 'implementing', 'verifying', 'reviewing'].includes(initial) &&
@@ -711,7 +756,15 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
       let prepared: PrepareResult
       let trustedBase: string
       try {
+        // CYAU-281 — which folder. The same run resumed, and an approved delivery adopted from an earlier run, continue
+        // in the folder their checkpoints recorded; a phase a restart interrupted continues in the folder its
+        // conversation was recorded in, so that conversation can be resumed. Anything else is a NEW attempt: a new
+        // folder, and the previous one stays as it was.
+        const continued = recordedWorktree() ?? interruptedWorktree(input)
+        if (continued) workspaceInput = {...workspaceInput, worktree: continued}
         prepared = prepare({...workspaceInput, base: input.base, pinnedBase: keptBase()})
+        // From here on the attempt has its folder: every later check looks at that one, never at a new one.
+        workspaceInput = {...workspaceInput, worktree: prepared.worktreePath}
         const confirmedBase = prepared.confirmedBase ?? null
         const verified = inspect(workspaceInput)
         assertVerifiedWorkspace(prepared, verified)
@@ -720,9 +773,9 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
       } catch (error) {
         try { move('blocked') } catch { /* the original failure stays authoritative */ }
         // CYAU-270 — a branch that does not align with GitHub keeps its own reason: the generic one would hide
-        // a conflict that only a person can resolve. CYAU-311 — so does a base the server did not confirm.
-        if (error instanceof AutomatorError &&
-          (error.code === ErrorCodes.Workspace.diverged || error.code === ErrorCodes.Workspace.untrustedBase)) throw error
+        // a conflict that only a person can resolve. CYAU-281: so do an unreadable attempt registry and a previous
+        // attempt's folder still in use, and CYAU-311's unconfirmed trusted base.
+        if (isWorkspaceStopWithReason(error)) throw error
         // The underlying failure travels with the stop: the generic reason alone could not be diagnosed.
         const cause = error instanceof Error ? error.message.replace(/\s+/gu, ' ').slice(0, 200) : ''
         throw new Error(`workspace ticket non attestabile (fail-closed)${cause ? `: ${cause}` : ''}`)

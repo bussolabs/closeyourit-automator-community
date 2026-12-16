@@ -144,6 +144,11 @@ export interface ClaimedTicketCandidate {
     rework?: unknown
     /** CYAU-300 — this round resolves a code conflict with main left by the previous one. */
     conflict_resolution?: unknown
+    /**
+     * CYAU-281 — the text a person confirmed when starting the ticket in draft: a string, or `{text}`. It may quote
+     * the ticket, so it reaches the session as a delimited note, never as an order. Missing = nothing changes.
+     */
+    confirmed_draft?: unknown
   }
 }
 

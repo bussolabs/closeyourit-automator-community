@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.73.5] - 2026-12-15
+
+### Changed
+
+- Le nuove versioni delle dipendenze devono essere pubblicate da almeno tre giorni prima che pnpm le selezioni (CITM-13).
+
+### Added
+
+- Ogni nuovo tentativo usa una cartella numerata e conserva i file del precedente. Una ripresa continua nella stessa cartella. Una sessione attiva mantiene il suo ramo (CYAU-281).
+- L’agente legge il testo confermato di una bozza come nota. Le istruzioni e i permessi restano quelli della fase e del piano approvato (CYAU-281).
+
 ## [0.73.4] - 2026-12-15
 
 ### Added

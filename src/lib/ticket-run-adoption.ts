@@ -20,7 +20,11 @@ export interface TicketRunAdoptionInput {
   ticket: string
   repository: string
   expectedBranch: string
-  expectedWorktree: string
+  /**
+   * CYAU-281 — whether the folder the delivery recorded is one of this ticket's attempt folders. Every attempt has
+   * its own, so the resume continues in the recorded one instead of comparing it with a single fixed path.
+   */
+  acceptsWorktree: (worktree: string) => boolean
   runsBase?: string
   now?: () => Date
 }
@@ -128,10 +132,11 @@ function listStoredRuns(base: string): {runs: StoredRun[]; invalid: InvalidStore
   return {runs, invalid}
 }
 
-function sameCanonicalPath(left: string | null, right: string): boolean {
-  if (!left || !path.isAbsolute(left) || !path.isAbsolute(right)) return false
+/** The recorded folder is absolute, still on disk, and one of this ticket's. */
+function acceptedWorktree(recorded: string | null, accepts: (worktree: string) => boolean): boolean {
+  if (!recorded || !path.isAbsolute(recorded)) return false
   try {
-    return fs.realpathSync(left) === fs.realpathSync(right)
+    return accepts(fs.realpathSync(recorded)) || accepts(path.resolve(recorded))
   } catch {
     return false
   }
@@ -197,7 +202,7 @@ export function adoptRecoverableTicketRun(input: TicketRunAdoptionInput): Ticket
       throw new Error('checkpoint in_review privo di attestazione gate/review valida')
     }
     if (candidate.checkpoint?.branch !== input.expectedBranch ||
-      !sameCanonicalPath(candidate.checkpoint?.worktree ?? null, input.expectedWorktree)) {
+      !acceptedWorktree(candidate.checkpoint?.worktree ?? null, input.acceptsWorktree)) {
       throw new Error('workspace/branch del recovery non attestabili')
     }
   }

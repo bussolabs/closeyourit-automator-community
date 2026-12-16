@@ -1,3 +1,5 @@
+minimumReleaseAge: 4320
+
 # pnpm 11 ignores native postinstalls by default (ERR_PNPM_IGNORED_BUILDS) → approve them here.
 # esbuild: vitest's transform engine (downloads the native binary via postinstall).
 allowBuilds:
