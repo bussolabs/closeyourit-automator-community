@@ -142,6 +142,7 @@ export interface TicketDetail extends TicketContent {
    * delimited note with the authoritative order around it. Missing when the server sends none.
    */
   confirmedDraft?: string
+  previousAttempt?: string
   /**
    * CYAU-297 — the tickets of the same group already approved, already filtered and capped. Untrusted: written by a
    * machine, it reaches the session only inside a delimited block.

@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.75.0] - 2026-12-16
+
+### Added
+
+- **Tentativi interrotti**: chi riprende la stessa fase può vedere fino a otto percorsi dei file già esaminati. Il passaggio funziona anche cambiando motore, senza trasferire contenuti dei file o comandi.
+
+### Fixed
+
+- **Consegne respinte**: se la consegna precedente è stata respinta senza osservazioni, la macchina riceve un suggerimento mirato al controllo fallito. Non cambia la valutazione della revisione. (CYRA-1437)
+
 ## [0.74.0] - 2026-12-16
 
 ### Added

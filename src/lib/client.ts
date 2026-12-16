@@ -149,6 +149,7 @@ export interface ClaimedTicketCandidate {
      * the ticket, so it reaches the session as a delimited note, never as an order. Missing = nothing changes.
      */
     confirmed_draft?: unknown
+    previous_attempt?: unknown
   }
 }
 

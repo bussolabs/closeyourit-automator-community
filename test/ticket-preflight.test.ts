@@ -548,9 +548,11 @@ describe('buildTicketPreflight — wiring operativo daemon/tick', () => {
       runId, authorizedCwd: '/managed/worktrees/CYAU/CYAU-34', branch: 'ticket/CYAU-34',
       beforeRuntime: vi.fn(async () => undefined), afterRuntime: vi.fn(async () => undefined), block: vi.fn(async () => undefined),
     }))
+    const candidate = {...queueCandidate, workflow: {...queueCandidate.workflow,
+      previous_attempt: {runtime: 'claude', files: ['app/previous.rb']}}}
     const preflight = buildTicketPreflight({
       probe: probe(), guidance, now: () => instant,
-      queue: {getTicketQueue: vi.fn(async () => ({outcome: 'candidate' as const, candidate: queueCandidate}))},
+      queue: {getTicketQueue: vi.fn(async () => ({outcome: 'candidate' as const, candidate}))},
       authorizeCwd: () => '/repo', attestRepository: () => true,
       lease: {acquire: vi.fn(async () => ({
         outcome: 'acquired' as const, runId: 'run-1', lease, attemptId: 'attempt-1',
@@ -572,6 +574,8 @@ describe('buildTicketPreflight — wiring operativo daemon/tick', () => {
     })
     expect(ticketCycle.prepare).toHaveBeenCalledWith(expect.objectContaining({runtime: 'codex'}))
     expect(result.action).not.toHaveProperty('model')
+    expect(result.action?.run).toContain('<untrusted-previous-attempt>')
+    expect(result.action?.run).toContain('app/previous.rb')
   })
 
   // CYAU-288 — a machine set to work with OpenCode: same skill and worktree, through the agent protocol engine.
@@ -963,12 +967,45 @@ describe('buildTicketPreflight — wiring operativo daemon/tick', () => {
     expect(run.indexOf('# Piano approvato dal CTO')).toBeLessThan(run.indexOf('<untrusted-rework-findings>'))
   })
 
+  it.each([
+    ['R409-ATTEMPT-003', 'review'],
+    ['R409-ATTEMPT-004', 'commit'],
+    ['R409-ATTEMPT-005', 'version'],
+    ['R409-ATTEMPT-006', 'diff'],
+    ['R422-ATTEMPT-001', 'schema'],
+  ])('explains delivery rejection %s without creating a review finding', async (code, term) => {
+    const previous_attempt = {rejection_code: code, detail: 'untrusted notes'}
+    const result = await autopilotPreflight(approvedPlan, {previous_attempt})('worker', claudeAction, queueContext)
+    expect(result.action?.run).toContain(code)
+    expect(result.ticket?.previousAttempt).toContain(term)
+    expect(result.action?.run).not.toContain('untrusted notes')
+    expect(result.ticket?.previousReviewFindings).toBeUndefined()
+  })
+
+  it.each(['constructor', '__proto__', 'R409-ATTEMPT-004 untrusted text'])('ignores unknown rejection %s', async code => {
+    const previous_attempt = {rejection_code: code}
+    const result = await autopilotPreflight(approvedPlan, {previous_attempt})('worker', claudeAction, queueContext)
+    expect(result.ticket?.previousAttempt).toBeUndefined()
+  })
+
   it('skill-mode: no rework section when the server sends none, or sends findings of another phase', async () => {
     const plain = (await autopilotPreflight(approvedPlan)('worker', claudeAction, queueContext)).action?.run ?? ''
     expect(plain).not.toContain('untrusted-rework-findings')
     const other = {phase: 'planner', attempt_id: 'a-1', findings: [{severity: 'major', title: 'x', detail: 'y'}]}
     const run = (await autopilotPreflight(approvedPlan, {rework: other})('worker', claudeAction, queueContext)).action?.run ?? ''
     expect(run).not.toContain('untrusted-rework-findings')
+  })
+
+  it.each(['claude', 'codex'])('adds the previous attempt from %s as untrusted context', async runtime => {
+    const previous_attempt = {runtime, files: ['app/main.rb', '../unsafe.rb', 'src/<tag>.ts', 'app/main.rb', '.env']}
+    const result = await autopilotPreflight(approvedPlan, {previous_attempt})('worker', claudeAction, queueContext)
+    const run = result.action?.run ?? ''
+    expect(run).toContain('<untrusted-previous-attempt>')
+    expect(run.split('app/main.rb')).toHaveLength(2)
+    expect(run).not.toContain('unsafe.rb')
+    expect(run).not.toContain('<tag>')
+    expect(run).not.toContain('.env')
+    expect(run.indexOf('# Piano approvato dal CTO')).toBeLessThan(run.indexOf('<untrusted-previous-attempt>'))
   })
 
   // CYAU-281 — scenario 7: the text a person confirmed in a draft start reaches the agent as a delimited note,
