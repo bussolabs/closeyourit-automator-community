@@ -1,12 +1,13 @@
 import {sessionSettings} from './session-settings'
 import * as fs from 'node:fs'
+import * as os from 'node:os'
 import * as path from 'node:path'
 import {resolveGitLayout} from './ticket-repo-guard'
 import {type CodexActionT} from './schema'
 import {CODEX_MODEL} from './models'
 import {extractRetryFindings} from './claude'
 import {FLOW_STEPS, SKILL_PLUGIN} from './flow-engine'
-import {ESCAPE_SOCKET_PATHS, sandboxAllowedDomains} from './guardrails'
+import {ESCAPE_SOCKET_PATHS, SANDBOX_DENIED_READ_PATHS, sandboxAllowedDomains} from './guardrails'
 import {guardrailsSettingsPath} from './paths'
 import {type AgentConversation, isConversationId, resumePrompt} from './agent-conversation'
 
@@ -109,6 +110,7 @@ function buildCodexSkillArgv(
 ): string[] {
   const gitRoots = action.sandbox === 'workspace-write' ? ticketGitWritableRoots(cwd) : []
   const filesystem = ['":root"="read"', `":workspace_roots"="${action.sandbox === 'workspace-write' ? 'write' : 'read'}"`, ...gitRoots.map((root) => `${JSON.stringify(root)}="write"`),
+    ...hiddenCredentialPaths().map((entry) => `${JSON.stringify(entry)}="none"`),
     ...hiddenSocketPaths(options.resolvePath).map((socket) => `${JSON.stringify(socket)}="none"`)]
     .join(', ')
   const prompt = skillPrompt(skill, action.run)
@@ -186,6 +188,16 @@ function realPathOrSame(target: string): string {
  */
 export function hiddenSocketPaths(resolvePath: (path: string) => string = realPathOrSame): string[] {
   return [...new Set(ESCAPE_SOCKET_PATHS.map((socket) => resolvePath(socket)))]
+}
+
+/**
+ * CYAU-310 — the credential folders Claude's sandbox may not read (`SANDBOX_DENIED_READ_PATHS` but the escape sockets),
+ * resolved from the session user's home. Codex and the ACP sandbox hide the same list, so the engines cannot drift.
+ * Only the session commands are denied: Codex itself still reads its own authentication outside the sandbox.
+ */
+export function hiddenCredentialPaths(home: string = os.homedir()): string[] {
+  return SANDBOX_DENIED_READ_PATHS.filter((entry) => !(ESCAPE_SOCKET_PATHS as readonly string[]).includes(entry))
+    .map((entry) => (entry.startsWith('~/') ? path.join(home, entry.slice(2)) : entry))
 }
 
 /** What a Codex `--json` session told about itself: its conversation name and its last message. */

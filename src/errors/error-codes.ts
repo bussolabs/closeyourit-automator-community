@@ -165,6 +165,12 @@ export const ErrorCodes = {
     // Remote CI or the draft→ready promotion cannot be attested within the configured window. It is not
     // a red: the work stays undelivered and can be resumed without declaring it defective.
     unavailable: 'C503-GATE-004',
+    // CYAU-294 — the regression proof of a bug fix failed: the added test passes on the base code too, fails on
+    // the fix, or does not exist. The work goes back to the implementer; this code closes it when it cannot.
+    proofFailed: 'C409-GATE-005',
+    // CYAU-294 — the regression proof could not be measured (the base copy does not prepare, a run times out):
+    // it says nothing about the agent's work, so the delivery stops without sending it back.
+    proofUnmeasurable: 'C503-GATE-006',
   },
   Deliver: {
     // Branch not deliverable (CYAU-24): push is allowed ONLY on `ticket/*` (consistent with the

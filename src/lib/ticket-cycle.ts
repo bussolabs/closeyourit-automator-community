@@ -1,3 +1,4 @@
+import {proveRegression, type ProofTestEntry} from './regression-proof'
 import {type AgentRunResult} from './agent-result'
 import * as fs from 'node:fs'
 import {GATE_BUSY_LABEL, withBusyMarker} from './busy-marker'
@@ -141,6 +142,7 @@ export function attestAutomaticGateConfig(repository: string, config: QualityGat
 }
 
 export interface TicketCycleInput {
+  ticketKind?: string
   runId: string
   project: string
   ticket: string
@@ -202,9 +204,8 @@ export interface TicketRunAfterResult {
 }
 
 export type WorkflowDeliveryVerification =
-  | {status: 'passed'; summary: string; headSha: string}
-  | {status: 'failed'; summary: string}
-  | {status: 'unavailable'; summary: string}
+  | {status: 'passed'; summary: string; headSha?: string; testEntry?: ProofTestEntry}
+  | {status: 'failed' | 'unavailable'; summary: string; errorCode?: string}
 
 /**
  * CYAU-295 — the outcome of the phone test: `failed` is a crash or a red build (back to the agent), `unavailable` a
@@ -325,6 +326,7 @@ export interface TicketCycleOptions {
   /** Registry/policy separate from the loader: it is always invoked, even when the loader is replaced in tests. */
   attestGate?: (repository: string, config: QualityGateConfig) => QualityGateConfig
   runGate?: (config: QualityGateConfig, runCheck: RunCheck) => Promise<GateReport>
+  proveRegression?: typeof proveRegression
   gateRunner?: (cwd: string, signal?: AbortSignal, env?: NodeJS.ProcessEnv) => RunCheck
   /** Reads the policy from the trusted base ref, never from the proposed branch. `null` = legacy repository without config. */
   loadGateAtRef?: (cwd: string, ref: string) => QualityGateConfig | null
@@ -895,6 +897,38 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
         return {status: result.status, summary: result.summary}
       }
 
+      // Enrollment is explicit: a missing section cannot turn off a release-mandated proof,
+      // and an unrelated repository without a supported reporter keeps its current checks.
+      // Older agents reject unknown fields in the self-hosted gate. Keep this rule in the binary
+      // and use it only for the exact policy shipped before this rolling upgrade.
+      const selfHosted = input.repository.trim().toLowerCase() === AUTOMATOR_REPOSITORY
+      const installedProof = selfHosted && JSON.stringify(trustedGate) === JSON.stringify(AUTOMATIC_TICKET_GATE)
+        ? {run: 'pnpm vitest run' as const, patterns: ['test/**/*.test.ts']} : undefined
+      const proofRequired = input.outcomeOwnedByServer && input.ticketKind?.trim().toLowerCase() === 'bug' &&
+        Boolean(selfHosted || trustedGate?.regression_proof)
+      const unavailableProof = (summary: string): WorkflowDeliveryVerification =>
+        ({status: 'unavailable', summary, errorCode: ErrorCodes.Gate.proofUnmeasurable})
+      const verifyProof = async (signal?: AbortSignal): Promise<WorkflowDeliveryVerification> => {
+        const config = trustedGate?.regression_proof ?? installedProof
+        if (!trustedGate || !config) return unavailableProof('No regression_proof command on the trusted base')
+        const timeout = trustedGate.timeout
+        const result = await withBusyMarker(prepared.worktreePath, {label: GATE_BUSY_LABEL, ticket: input.ticket},
+          () => (options.proveRegression ?? proveRegression)({
+            cwd: prepared.worktreePath, base: trustedBase, config, timeout, slot: testSlotFor(input.ticket), signal,
+          }))
+        if (result.status === 'unmeasurable') return unavailableProof('Regression proof unavailable: ' + result.reason)
+        if (result.status !== 'proven') {
+          const summary = {
+            passes_on_base: 'A new test passes on the base and does not reproduce the bug.',
+            fails_on_fix: 'A new test fails on the fix.',
+            missing_test: 'Add a new selectable regression test that fails before the fix.',
+          }[result.status]
+          return {status: 'failed', summary: summary + ' ' + result.command, errorCode: ErrorCodes.Gate.proofFailed}
+        }
+        const summary = 'Every new test failed on the base twice and passed twice on ' + result.headSha
+        return {status: 'passed', headSha: result.headSha, summary, testEntry: {command: result.command, status: 'passed', summary}}
+      }
+
       const completeDelivery = async (
         automation: TicketAutomationEvidence,
         result: AgentRunResult,
@@ -1341,14 +1375,21 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
           if (currentPhase() === 'in_review') move('completed', prepared, 'success')
           return {outcome: 'complete' as const, runStatus: 'success' as const, errorCode: null}
         },
-        ...(remoteConfig ? {
-          async verifyWorkflowDelivery(result: Record<string, unknown>, signal?: AbortSignal) {
+        ...(remoteConfig || proofRequired ? {
+          async verifyWorkflowDelivery(result: Record<string, unknown>, signal?: AbortSignal): Promise<WorkflowDeliveryVerification> {
+            const proof = proofRequired && ['delivered', 'already-delivered'].includes(String(result.state))
+              ? await verifyProof(signal ?? input.signal) : undefined
+            if (proof && proof.status !== 'passed') return proof
+            if (!remoteConfig) return proof ?? {status: 'passed', summary: 'No remote verification configured'}
             const prUrl = workflowPrUrl(result)
-            // With a v2 remote policy the PR is not optional: `skipped` would bypass the whole gate and
-            // allow the server delivery without any attested GitHub SHA.
-            if (!prUrl) return {status: 'failed' as const, summary: 'risultato senza consegna PR attestabile'}
-            return normalizeRemoteResult(await verifyRemote(remoteInput(prUrl), signal ?? input.signal))
+            if (!prUrl) return {status: 'failed', summary: 'risultato senza consegna PR attestabile'}
+            const remote = normalizeRemoteResult(await verifyRemote(remoteInput(prUrl), signal ?? input.signal))
+            if (!proof || remote.status !== 'passed') return remote
+            if (remote.headSha !== proof.headSha) return unavailableProof('The remote commit changed after the regression proof')
+            return {...remote, testEntry: proof.testEntry}
           },
+        } : {}),
+        ...(remoteConfig ? {
           async finalizeWorkflowDelivery(result: Record<string, unknown>, verifiedSha: string) {
             const prUrl = workflowPrUrl(result)
             if (!prUrl) return {status: 'failed' as const, summary: 'risultato senza consegna PR attestabile'}
@@ -1413,7 +1454,7 @@ export function makeTicketCycleProvider(options: TicketCycleOptions = {}): Ticke
             return input.testerDryRun ? {...report, advisory: true} : report
           },
         } : {}),
-        ...(remoteConfig || emulatorConfig || (testerEnabled() && input.testerCriteria?.length) ? {
+        ...(proofRequired || remoteConfig || emulatorConfig || (testerEnabled() && input.testerCriteria?.length) ? {
           async afterWorkflowVerificationFailure(summary: string) {
             return retryAfterWorkflowFinding(summary)
           },

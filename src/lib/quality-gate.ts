@@ -120,7 +120,16 @@ const SharedDirectoriesSchema = z.array(z.string().regex(
 )).refine((dirs) => dirs.every((dir, i) => dirs.every((other, j) =>
   i === j || (dir !== other && !dir.startsWith(`${other}/`)))), 'Duplicate or overlapping shared directories')
 
+/** Only structured reporters can distinguish failed assertions from a broken toolchain. */
+const RegressionProofConfigSchema = z.object({
+  run: z.enum(['pnpm vitest run', 'bundle exec rspec']),
+  patterns: z.array(z.string().trim().min(1)).min(1),
+  timeout: TimeoutSchema.optional(),
+}).strict()
+export type RegressionProofConfig = z.infer<typeof RegressionProofConfigSchema>
+
 const QualityGateBaseSchema = z.object({
+    regression_proof: RegressionProofConfigSchema.optional(),
     setup: RepositorySetupSchema.optional(),
     shared_directories: SharedDirectoriesSchema.optional(),
     /** Runner prefix common to all checks (Technical analysis: "run with mise"); [] = no wrap. */

@@ -2684,3 +2684,183 @@ describe('the trusted base commit of a run (CYAU-311)', () => {
     expect(readRun(file(runsBase)).run?.trusted_base).toBe(KEPT)
   })
 })
+
+describe('regression proof of a bug (CYAU-294)', () => {
+  const bug = {...input, outcomeOwnedByServer: true, ticketKind: 'bug'}
+  const delivered = {
+    state: 'delivered', delivery: {prUrl: 'https://github.com/bussolabs/closeyourit-automator-community/pull/9'},
+  }
+  const proofSection = {run: 'pnpm vitest run', patterns: ['test/**/*.test.ts']}
+  const gateWithProof = (remote = false) => vi.fn(() => ({
+    version: remote ? 2 : 1, runner: ['mise', 'exec', '--'], timeout: 600,
+    checks: [{stage: 'lint', run: 'lint', required: true}],
+    regression_proof: proofSection,
+    ...(remote ? {remote: {provider: 'github', required_checks: ['ci / ci-gate'], timeout: 1800, poll_interval: 10}} : {}),
+  }))
+  const command = 'automator regression-proof: pnpm vitest run test/bug.test.ts'
+
+  it('keeps the gate readable by 0.75 while enforcing the installed proof on an unchanged base', async () => {
+    const {regression_proof, ...legacy} = AUTOMATIC_TICKET_GATE
+    const seen: string[] = []
+    const lifecycle = await provider(temporaryDirectory(), {
+      loadGateAtRef: () => legacy,
+      proveRegression: async ({config}) => {
+        seen.push(config.run)
+        return {status: 'missing_test', command}
+      },
+    }).prepare(bug)
+    await expect(lifecycle.verifyWorkflowDelivery!(delivered)).resolves.toMatchObject({status: 'failed'})
+    expect(seen).toEqual(['pnpm vitest run'])
+    expect(regression_proof).toBeUndefined()
+  })
+
+  it('does not infer a regression command from a changed legacy policy', async () => {
+    const lifecycle = await provider(temporaryDirectory(), {
+      loadGateAtRef: () => ({...AUTOMATIC_TICKET_GATE, timeout: 1}),
+    }).prepare(bug)
+    await expect(lifecycle.verifyWorkflowDelivery!(delivered)).resolves.toMatchObject({
+      status: 'unavailable', summary: expect.stringContaining('regression_proof'),
+    })
+  })
+
+  it('a proven fix passes and carries the measured entry; the proof reads the trusted section', async () => {
+    const proveRegression = vi.fn(async () => ({status: 'proven' as const, headSha: 'a'.repeat(40), files: ['test/bug.test.ts'], command}))
+    const lifecycle = await provider(temporaryDirectory(), {loadGateAtRef: gateWithProof(), proveRegression}).prepare(bug)
+
+    const verification = await lifecycle.verifyWorkflowDelivery!(delivered)
+
+    expect(verification).toMatchObject({
+      status: 'passed',
+      testEntry: {command, status: 'passed', summary: expect.stringContaining('failed on the base twice')},
+    })
+    expect(proveRegression).toHaveBeenCalledWith(expect.objectContaining({
+      cwd: workspace.worktreePath, base: CONFIRMED_BASE, config: proofSection,
+      timeout: 600, slot: '_cyau_35',
+    }))
+  })
+
+  it.each([
+    ['passes_on_base', 'passes on the base'],
+    ['fails_on_fix', 'fails on the fix'],
+  ] as const)('%s: the work goes back to the implementer with the reason', async (status, reason) => {
+    const proveRegression = vi.fn(async () => ({status, files: ['test/bug.test.ts'], command}))
+    const verifyRemoteGate = vi.fn()
+    const lifecycle = await provider(temporaryDirectory(), {
+      loadGateAtRef: gateWithProof(true), proveRegression, verifyRemoteGate,
+    }).prepare(bug)
+
+    const verification = await lifecycle.verifyWorkflowDelivery!(delivered)
+
+    expect(verification).toMatchObject({status: 'failed', errorCode: 'C409-GATE-005', summary: expect.stringContaining(reason)})
+    // The proof comes first: a test that proves nothing does not even wait for the remote CI.
+    expect(verifyRemoteGate).not.toHaveBeenCalled()
+    await lifecycle.beforeRuntime()
+    const retry = await lifecycle.afterWorkflowVerificationFailure!((verification as {summary: string}).summary)
+    expect(retry).toMatchObject({outcome: 'retry', retryPrompt: expect.stringContaining(reason)})
+  })
+
+  it('a bug fix without a test asks the implementer for one', async () => {
+    const proveRegression = vi.fn(async () => ({status: 'missing_test' as const, command: 'automator regression-proof: pnpm vitest run'}))
+    const lifecycle = await provider(temporaryDirectory(), {loadGateAtRef: gateWithProof(), proveRegression}).prepare(bug)
+
+    await expect(lifecycle.verifyWorkflowDelivery!(delivered)).resolves.toMatchObject({
+      status: 'failed', errorCode: 'C409-GATE-005', summary: expect.stringContaining('Add a new selectable regression test'),
+    })
+  })
+
+  it('a proof still red at the end of the budget stops the ticket as blocked', async () => {
+    const runsBase = temporaryDirectory()
+    const proveRegression = vi.fn(async () => ({status: 'passes_on_base' as const, files: ['test/bug.test.ts'], command}))
+    const lifecycle = await provider(runsBase, {loadGateAtRef: gateWithProof(), proveRegression}).prepare(bug)
+    await lifecycle.beforeRuntime()
+
+    const first = await lifecycle.verifyWorkflowDelivery!(delivered)
+    expect(await lifecycle.afterWorkflowVerificationFailure!((first as {summary: string}).summary)).toMatchObject({outcome: 'retry'})
+    await lifecycle.beforeRuntime()
+    const second = await lifecycle.verifyWorkflowDelivery!(delivered)
+
+    expect(await lifecycle.afterWorkflowVerificationFailure!((second as {summary: string}).summary)).toMatchObject({
+      outcome: 'complete', runStatus: 'failure', errorCode: 'C409-CYCLE-002',
+    })
+    expect(readRun(runPath(input.runId, runsBase)).run?.checkpoints.at(-1)?.phase).toBe('blocked')
+  })
+
+  it('an unmeasurable proof stops without blaming the agent and without the remote CI', async () => {
+    const proveRegression = vi.fn(async () => ({
+      status: 'unmeasurable' as const, reason: 'could not prepare the base', command,
+    }))
+    const verifyRemoteGate = vi.fn()
+    const lifecycle = await provider(temporaryDirectory(), {
+      loadGateAtRef: gateWithProof(true), proveRegression, verifyRemoteGate,
+    }).prepare(bug)
+
+    await expect(lifecycle.verifyWorkflowDelivery!(delivered)).resolves.toMatchObject({
+      status: 'unavailable', errorCode: 'C503-GATE-006', summary: expect.stringContaining('unavailable'),
+    })
+    expect(verifyRemoteGate).not.toHaveBeenCalled()
+  })
+
+  it('with a remote CI the measured entry travels with the green attestation', async () => {
+    const proveRegression = vi.fn(async () => ({status: 'proven' as const, headSha: 'a'.repeat(40), files: ['test/bug.test.ts'], command}))
+    const verifyRemoteGate = vi.fn(async () => ({
+      status: 'passed' as const, summary: 'CI green', headSha: 'a'.repeat(40), requiredChecks: ['ci / ci-gate'],
+    }))
+    const lifecycle = await provider(temporaryDirectory(), {
+      loadGateAtRef: gateWithProof(true), proveRegression, verifyRemoteGate,
+    }).prepare(bug)
+
+    await expect(lifecycle.verifyWorkflowDelivery!(delivered)).resolves.toMatchObject({
+      status: 'passed', headSha: 'a'.repeat(40), testEntry: {command, status: 'passed'},
+    })
+    expect(proveRegression.mock.invocationCallOrder[0]).toBeLessThan(verifyRemoteGate.mock.invocationCallOrder[0])
+  })
+
+  it('a bug without a trusted test command cannot advance', async () => {
+    const proveRegression = vi.fn()
+    const lifecycle = await provider(temporaryDirectory(), {loadGateAtRef: vi.fn(() => null), proveRegression}).prepare(bug)
+
+    await expect(lifecycle.verifyWorkflowDelivery!(delivered)).resolves.toMatchObject({
+      status: 'unavailable', summary: expect.stringContaining('regression_proof'),
+    })
+    expect(proveRegression).not.toHaveBeenCalled()
+  })
+
+  it('invalidates a proof when remote verification sees another commit', async () => {
+    const lifecycle = await provider(temporaryDirectory(), {
+      loadGateAtRef: gateWithProof(true),
+      proveRegression: async () => ({status: 'proven', headSha: 'a'.repeat(40), files: ['test/bug.test.ts'], command}),
+      verifyRemoteGate: async () => ({status: 'passed', summary: 'OK', headSha: 'b'.repeat(40)}),
+    }).prepare(bug)
+    await expect(lifecycle.verifyWorkflowDelivery!(delivered)).resolves.toMatchObject({status: 'unavailable'})
+  })
+
+  it('leaves unconfigured repositories on their existing delivery path', async () => {
+    const lifecycle = await provider(temporaryDirectory(), {loadGateAtRef: vi.fn(() => null)})
+      .prepare({...bug, repository: 'example/not-enrolled'})
+    expect(lifecycle.verifyWorkflowDelivery).toBeUndefined()
+    expect(lifecycle.afterWorkflowVerificationFailure).toBeUndefined()
+  })
+
+  it('a task ticket, or a phase not owned by the server, does not get the proof: the delivery stays as today', async () => {
+    const proveRegression = vi.fn()
+    const task = await provider(temporaryDirectory(), {loadGateAtRef: gateWithProof(), proveRegression})
+      .prepare({...bug, ticketKind: 'task'})
+    expect(task.verifyWorkflowDelivery).toBeUndefined()
+    expect(task.afterWorkflowVerificationFailure).toBeUndefined()
+
+    const local = await provider(temporaryDirectory(), {loadGateAtRef: gateWithProof(), proveRegression})
+      .prepare({...input, ticketKind: 'bug'})
+    expect(local.verifyWorkflowDelivery).toBeUndefined()
+    expect(proveRegression).not.toHaveBeenCalled()
+  })
+
+  it('a bug result that delivers no work is not proven', async () => {
+    const proveRegression = vi.fn()
+    const lifecycle = await provider(temporaryDirectory(), {loadGateAtRef: gateWithProof(), proveRegression}).prepare(bug)
+
+    await expect(lifecycle.verifyWorkflowDelivery!({state: 'blocked'})).resolves.toEqual({
+      status: 'passed', summary: 'No remote verification configured',
+    })
+    expect(proveRegression).not.toHaveBeenCalled()
+  })
+})

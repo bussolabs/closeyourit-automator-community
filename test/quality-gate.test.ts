@@ -124,6 +124,33 @@ describe('quality-gate — schema and loader (versioned per-repository config)',
     })
   })
 
+  // CYAU-294 — the optional section that says how to run a list of test files, in both versions.
+  it.each([
+    {version: 1},
+    {version: 2, remote: {provider: 'github', required_checks: ['ci / ci-gate']}},
+  ])('version $version accepts the optional regression_proof section', (head) => {
+    const config = QualityGateConfigSchema.parse({
+      ...head,
+      checks: [{stage: 'lint', run: 'pnpm lint'}],
+      regression_proof: {run: 'pnpm vitest run', patterns: ['test/**/*.test.ts'], timeout: 600},
+    })
+    expect(config.regression_proof).toEqual({
+      run: 'pnpm vitest run', patterns: ['test/**/*.test.ts'], timeout: 600,
+    })
+    expect(QualityGateConfigSchema.parse({...head, checks: [{stage: 'lint', run: 'x'}]}).regression_proof).toBeUndefined()
+  })
+
+  it('rejects a regression_proof section without command or patterns, or with unknown keys', () => {
+    const parse = (regression_proof: unknown) => QualityGateConfigSchema.safeParse({
+      version: 1, checks: [{stage: 'lint', run: 'x'}], regression_proof,
+    }).success
+    expect(parse({patterns: ['test/**']})).toBe(false)
+    expect(parse({run: 'pnpm vitest run', patterns: []})).toBe(false)
+    expect(parse({run: '  ', patterns: ['test/**']})).toBe(false)
+    expect(parse({run: 'x', patterns: ['test/**'], skip: true})).toBe(false)
+    expect(parse({run: 'x', patterns: ['test/**'], timeout: 7200})).toBe(false)
+  })
+
   it('rejects unknown versions and a v2 without remote gate', () => {
     expect(QualityGateConfigSchema.safeParse({version: 3, checks: [{stage: 'unit', run: 'x'}]}).success).toBe(false)
     expect(QualityGateConfigSchema.safeParse({version: 2, checks: [{stage: 'unit', run: 'x'}]}).success).toBe(false)

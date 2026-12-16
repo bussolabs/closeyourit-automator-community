@@ -275,6 +275,8 @@ const SAFE_SERVICE_ENV = new Set([
   // Machine-side switches, off unless `install` saw them set to 1 (CYAU-328, CYAU-329): the server cannot turn them on.
   'AUTOMATOR_REVIEW_READS_CODE',
   'AUTOMATOR_TESTER',
+  // Cleanup of concluded tickets (CYAU-365): `dry-run` or `off`, only ever narrows what the daemon removes.
+  'AUTOMATOR_CLEANUP',
 ])
 
 /** Deterministic quoting of the systemd subset emitted by Automator. `%` is always made literal. */

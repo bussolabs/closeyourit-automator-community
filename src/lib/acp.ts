@@ -5,9 +5,9 @@ import * as path from 'node:path'
 import {StringDecoder} from 'node:string_decoder'
 import {type AcpAgentProfile} from './acp-agents'
 import {STREAM_MAX_LINE_BYTES} from './claude-stream'
-import {hiddenSocketPaths, skillPrompt, ticketGitWritableRoots} from './codex'
+import {hiddenCredentialPaths, hiddenSocketPaths, skillPrompt, ticketGitWritableRoots} from './codex'
 import {evaluateCommand} from './command-policy'
-import {ESCAPE_SOCKET_PATHS, SANDBOX_DENIED_READ_PATHS, sandboxAllowedDomains} from './guardrails'
+import {sandboxAllowedDomains} from './guardrails'
 import {redactSecrets} from './secret-redaction'
 import {type AcpActionT} from './schema'
 import {sessionSettings} from './session-settings'
@@ -54,8 +54,7 @@ export function buildAcpArgv(action: AcpActionT, profile: AcpAgentProfile, cwd: 
     ...(write ? ticketGitWritableRoots(cwd).map((root): [string, 'write'] => [root, 'write']) : []),
     [os.tmpdir(), 'write'],
     ...profile.stateDirs(home).map((dir): [string, 'write'] => [dir, 'write']),
-    ...SANDBOX_DENIED_READ_PATHS.filter((entry) => !(ESCAPE_SOCKET_PATHS as readonly string[]).includes(entry))
-      .map((entry): [string, 'none'] => [entry.startsWith('~/') ? path.join(home, entry.slice(2)) : entry, 'none']),
+    ...hiddenCredentialPaths(home).map((entry): [string, 'none'] => [entry, 'none']),
     ...hiddenSocketPaths(options.resolvePath).map((socket): [string, 'none'] => [socket, 'none']),
   ]
   const filesystem = ['":root"="read"', ...entries.map(([entry, access]) => `${JSON.stringify(entry)}="${access}"`)].join(', ')

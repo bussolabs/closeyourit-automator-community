@@ -3,6 +3,7 @@ import {buildCodexArgv, CODEX_BIN, readCodexEvent} from '../src/lib/codex'
 import {composeRetryRun} from '../src/lib/claude'
 import {CONVERSATION_RESUME_PROMPT} from '../src/lib/agent-conversation'
 import {type CodexActionT, PlaybookSchema} from '../src/lib/schema'
+import {SANDBOX_DENIED_READ_PATHS} from '../src/lib/guardrails'
 
 /** Builds a typed codex Action with the defaults applied (via zod). */
 function codexAction(partial: Record<string, unknown>): CodexActionT {
@@ -139,6 +140,19 @@ describe('buildCodexArgv in skill-mode', () => {
     {matcher: 'Edit|Write|MultiEdit|NotebookEdit', hooks: [{type: 'command', command: '"/usr/bin/node" "/h/require-worktree.mjs"'}]},
   ]
   const skill = {command: '/closeyourit-skills:autopilot', args: 'CYRA-7', plugin_dir: '/opt/skills/current'}
+  // CYAU-310 — the credential folders Claude's sandbox may not read, hidden from Codex's session commands too.
+  const credentials = ['.config/gh', '.config/closeyourit-automator', '.claude', '.codex', '.local/share/keyrings']
+    .map((entry) => `${JSON.stringify(path.join(os.homedir(), entry))}="none"`).join(', ')
+
+  it('hides from the session commands every credential folder Claude\'s sandbox may not read', () => {
+    const argv = buildCodexArgv(codexAction({run: 'x', skill}), settingsFile(guardrails), undefined, {resolvePath: (p) => p})
+    const filesystem = argv.find((arg) => arg.startsWith('permissions.automator.filesystem=')) ?? ''
+
+    for (const entry of SANDBOX_DENIED_READ_PATHS) {
+      const denied = entry.startsWith('~/') ? path.join(os.homedir(), entry.slice(2)) : entry
+      expect(filesystem).toContain(`${JSON.stringify(denied)}="none"`)
+    }
+  })
 
   // Seen on the Raspberry hosts (AAC-13): `/var/run` is a link to `/run`, Docker is installed, and the sandbox died
   // in half a second trying to hide the same socket twice, once through the link.
@@ -147,6 +161,7 @@ describe('buildCodexArgv in skill-mode', () => {
     const argv = buildCodexArgv(codexAction({run: 'placeholder', skill}), settingsFile(guardrails), undefined, {resolvePath})
 
     expect(argv).toContain('permissions.automator.filesystem={":root"="read", ":workspace_roots"="read", ' +
+      `${credentials}, ` +
       '"/run/user"="none", "/run/dbus"="none", "/run/systemd"="none", ' +
       '"/run/docker.sock"="none", "/var/lib/incus"="none", "/run/incus"="none"}')
   })
@@ -160,6 +175,7 @@ describe('buildCodexArgv in skill-mode', () => {
     expect(argv).toContain('features.network_proxy=true')
     expect(argv).toContain('default_permissions="automator"')
     expect(argv).toContain('permissions.automator.filesystem={":root"="read", ":workspace_roots"="read", ' +
+      `${credentials}, ` +
       '"/run/user"="none", "/run/dbus"="none", "/run/systemd"="none", "/var/run/docker.sock"="none", ' +
       '"/run/docker.sock"="none", "/var/lib/incus"="none", "/run/incus"="none"}')
     expect(argv).toContain('permissions.automator.network.enabled=true')
@@ -209,6 +225,7 @@ describe('buildCodexArgv in skill-mode', () => {
       `${JSON.stringify(path.join(common, 'refs', 'heads', 'ticket'))}="write", ${JSON.stringify(path.join(common, 'logs', 'refs', 'heads', 'ticket'))}="write", ` +
       `${JSON.stringify(path.join(common, 'refs', 'remotes', 'origin'))}="write", ${JSON.stringify(path.join(common, 'logs', 'refs', 'remotes', 'origin'))}="write", ` +
       `${JSON.stringify(path.join(common, 'refs', 'tags'))}="write", ` +
+      `${credentials}, ` +
       '"/run/user"="none", "/run/dbus"="none", "/run/systemd"="none", "/var/run/docker.sock"="none", ' +
       '"/run/docker.sock"="none", "/var/lib/incus"="none", "/run/incus"="none"}')
     // The directories a first commit or push writes to exist before the session starts.

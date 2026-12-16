@@ -44,6 +44,25 @@ describe('quality gate of the base ref', () => {
     if (config?.version === 2) expect(config.remote.required_checks).toEqual(['ci / trusted'])
   })
 
+  // CYAU-294 — the command of the regression proof comes from the base: the agent cannot point it at a test that
+  // always passes or drop it from its branch.
+  it('reads the regression_proof section from the base and ignores the one rewritten in the worktree', () => {
+    const root = repo(false)
+    fs.mkdirSync(path.join(root, '.closeyourit'))
+    const gate = (run: string) => [
+      'version: 1', 'runner: []', 'checks:', '  - {stage: lint, run: lint}',
+      'regression_proof:', `  run: ${run}`, '  patterns: ["test/**/*.test.ts"]', '',
+    ].join('\n')
+    fs.writeFileSync(path.join(root, '.closeyourit', 'quality-gate.yml'), gate('pnpm vitest run'))
+    spawnSync('git', ['-C', root, 'add', '.'])
+    spawnSync('git', ['-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'proof'])
+    fs.writeFileSync(path.join(root, '.closeyourit', 'quality-gate.yml'), gate('"true"'))
+
+    expect(loadQualityGateAtRef(root, 'HEAD')?.regression_proof).toEqual({
+      run: 'pnpm vitest run', patterns: ['test/**/*.test.ts'],
+    })
+  })
+
   it('a legacy repository without the file returns null, an unattestable ref fails closed', () => {
     const root = repo(false)
     expect(loadQualityGateAtRef(root, 'HEAD')).toBeNull()

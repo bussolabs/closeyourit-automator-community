@@ -5,6 +5,7 @@ import {initializeDaemonScopes} from '../lib/process-containment'
 import {runDaemon} from '../lib/daemon'
 import {makeSupporterPass} from '../lib/supporter'
 import {makeCouncilPass} from '../lib/council'
+import {makeWorktreeCleanupPass} from '../lib/worktree-cleanup'
 import {hasOperationalHostIdentity, loadSecrets, secretCapabilities} from '../lib/config'
 import {combineBeats, heartbeatMissingReason, makeHeartbeat} from '../lib/heartbeat'
 import {makeHostRegistrar} from '../lib/host'
@@ -109,6 +110,7 @@ export default class Daemon extends BaseCommand {
       sync: makeSync(secrets, log), // undefined when sync is not configured → local playbook file
       supporter: makeSupporterPass(secrets, {log}), // CYAU-235
       council: makeCouncilPass(secrets, {log}), // CYAU-273
+      cleanup: makeWorktreeCleanupPass({log}), // CYAU-365
       preflight: makeTicketPreflight(secrets),
       // CYAU-101: a stop with a candidate in hand puts the ticket on hold server-side, so the project
       // queue advances instead of fetching the same ticket again at every tick.

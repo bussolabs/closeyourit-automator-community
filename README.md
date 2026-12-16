@@ -692,6 +692,27 @@ insufficiente interrompe la preparazione con un errore, senza avviare l'agente.
   HEAD locale/remoto, aspetta la CI, avvia la cross-review, riattesta lo SHA, rende pronta la PR e soltanto dopo
   consegna il risultato al server. Rosso, check mancante, timeout, push concorrente o risposta GitHub illeggibile
   non avanzano né PR né ticket.
+- **Prova di regressione per i bug** (CYAU-294). Per i ticket gestiti dal server, il progetto può
+  aggiungere a `.closeyourit/quality-gate.yml` (versione 1 o 2) la sezione seguente sulla base fidata.
+  In questo repository la policy installata la richiede. Gli altri progetti senza sezione restano invariati.
+
+  ```yaml
+  regression_proof:
+    run: pnpm vitest run
+    patterns: ["test/**/*.test.ts"]
+    timeout: 900
+  ```
+
+  Sono supportati Vitest e RSpec (`bundle exec rspec` con `patterns: ["spec/**/*_spec.rb"]`).
+  Il timeout è per singola esecuzione e, se omesso, si usa quello dei controlli di qualità.
+  Servono Linux con isolamento forte, runtime installati e dipendenze preparate in `node_modules` o
+  `.bundle/gems`. La prova usa il reporter JSON senza rete, con dipendenze in sola lettura.
+  Prima della revisione la macchina copia i file di test **aggiunti** dal ramo sulla base comune.
+  Ogni caso selezionato deve fallire per asserzione due volte sulla base e passare due volte sul
+  commit proposto, ogni volta in una copia pulita. Un test aggiunto solo a un file esistente non basta.
+  Un test mancante o verde sulla base, oppure rosso sulla correzione, torna all’agente entro il budget
+  di correzione. Errori di avvio, timeout, risultati incoerenti e cambio di commit fermano la consegna.
+  La macchina registra il controllo superato in `work_report.tests` con il commit misurato.
 - **Prova su telefono simulato** (CYAU-295). Un progetto mobile la attiva con una sezione facoltativa `emulator`
   in `.closeyourit/quality-gate.yml` (versione 1 o 2), letta come `remote` solo dal ref base fidato: un ramo di
   lavoro che la toglie non la spegne.

@@ -1,3 +1,4 @@
+import {type WorkflowDeliveryVerification} from '../src/lib/ticket-cycle'
 import {type BrowserBlock, type BrowserReport} from '../src/lib/browser-tester'
 import {type TesterBlock, type TesterReport} from '../src/lib/tester'
 import * as fs from 'node:fs'
@@ -129,10 +130,7 @@ async function dispatch(opts: {
   authorizedCwd?: string
   /** CYRA-872: the ticket cycle outcome after every session (a `retry` runs one more session). */
   afterRuntime?: () => Promise<{outcome: 'retry'; retryPrompt: string} | {outcome: 'complete'; runStatus: 'success'; errorCode: null}>
-  verify?: (result: Record<string, unknown>) => Promise<
-    {status: 'passed'; summary: string; headSha: string} |
-    {status: 'failed' | 'unavailable'; summary: string}
-  >
+  verify?: (result: Record<string, unknown>) => Promise<WorkflowDeliveryVerification>
   finalize?: (result: Record<string, unknown>, sha: string) => Promise<
     {status: 'passed'; summary: string; headSha: string} |
     {status: 'failed' | 'unavailable'; summary: string}
@@ -1355,6 +1353,51 @@ describe('runOnce — phase result delivery (CYAU-105)', () => {
     expect(deliver).toHaveBeenCalledWith(expect.objectContaining({
       review: expect.objectContaining({depth: 'result'}),
     }))
+  })
+
+  it('reports an unavailable proof to the attempt without running the review', async () => {
+    const deliver = vi.fn<[AttemptDelivery], Promise<AttemptDeliveryResult>>()
+    const reportFailure = vi.fn(async () => undefined)
+    const reviewOnDiff = vi.fn()
+    const {action} = await dispatch({
+      executionPhase: 'autopilot', stdout: JSON.stringify(AUTOPILOT_RESULT), deliver, reviewOnDiff, reportFailure,
+      verify: async () => ({status: 'unavailable', errorCode: 'C503-GATE-006', summary: 'Missing proof command'}),
+    })
+    expect(action.errorCode).toBe('C503-GATE-006')
+    expect(reportFailure).toHaveBeenCalledWith('Missing proof command')
+    expect(reviewOnDiff).not.toHaveBeenCalled()
+    expect(deliver).not.toHaveBeenCalled()
+  })
+
+  it.each(['unchanged', 'changed', 'reported-other'] as const)('binds the regression proof to the delivered commit (%s)', async mode => {
+    const cwd = fs.mkdtempSync(path.join(dir, 'proof-'))
+    const git = (...args: string[]) => {
+      const result = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], {cwd, encoding: 'utf8'})
+      expect(result.status).toBe(0)
+      return result.stdout.trim()
+    }
+    git('init', '-q', '-b', 'ticket/CYAU-178')
+    git('commit', '--allow-empty', '-qm', 'fix')
+    const headSha = git('rev-parse', 'HEAD')
+    const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'contracts/agent-result/v2/fixtures/valid/autopilot_delivered.json'), 'utf8'))
+    fixture.work_report.commit = mode === 'reported-other' ? 'f'.repeat(40) : headSha
+    const testEntry = {command: 'automator regression-proof: test', status: 'passed' as const, summary: 'Measured'}
+    const deliver = vi.fn<[AttemptDelivery], Promise<AttemptDeliveryResult>>().mockResolvedValue({outcome: 'ok', status: 200})
+    await dispatch({
+      authorizedCwd: cwd, stdout: JSON.stringify(fixture), executionPhase: 'autopilot', deliver,
+      verify: async () => ({status: 'passed', headSha, summary: 'green', testEntry}),
+      reviewOnDiff: async () => {
+        if (mode === 'changed') git('commit', '--allow-empty', '-qm', 'another commit')
+        return ATTESTATA
+      },
+    })
+    if (mode === 'unchanged') {
+      expect(deliver).toHaveBeenCalledWith(expect.objectContaining({
+        result: expect.objectContaining({work_report: expect.objectContaining({tests: expect.arrayContaining([testEntry])})}),
+      }))
+    } else {
+      expect(deliver).not.toHaveBeenCalled()
+    }
   })
 
   it('moves a verified proposal across workers after a technical fault and reruns the gate and diff review', async () => {

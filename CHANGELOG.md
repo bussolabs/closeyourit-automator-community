@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.77.0] - 2026-12-16
+
+### Added
+
+- **La macchina toglie da sola le cartelle dei ticket conclusi.** A macchina libera cancella cartella e database di prova dei ticket risolti o chiusi, già pubblicati. Il ramo resta. `AUTOMATOR_CLEANUP=dry-run` la fa solo provare, `off` la spegne. (CYAU-365)
+
+### Security
+
+- **Credenziali della macchina nascoste anche a Codex.** Quando lavora con Codex, l'agente non può più leggere le cartelle dove la macchina tiene le sue credenziali, come già succedeva con Claude. (CYAU-310)
+
+## [0.76.0] - 2026-12-16
+
+### Added
+
+- Nei progetti abilitati, prima di consegnare un bug la macchina verifica due volte che i nuovi test falliscano sulla base e passino sulla correzione. Registra la prova sul commit verificato e ferma la consegna se manca o è incoerente (CYAU-294).
+
 ## [0.75.0] - 2026-12-16
 
 ### Added

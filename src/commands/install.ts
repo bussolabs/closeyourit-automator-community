@@ -6,6 +6,7 @@ import {buildPathEnv, detectPlatform, serviceManager, userRuntimeDir} from '../l
 import {installAutoUpdate} from '../lib/auto-update-timer'
 import {codexHomeDir, configDir, installRoot as managedInstallRoot, playbookPath, stateDir, worktreesDir} from '../lib/paths'
 import {installGuardrails} from '../lib/guardrails'
+import {cleanupMode} from '../lib/worktree-cleanup'
 import {saveManagedServiceConfig} from '../lib/managed-service'
 import {enableSecureCredentials} from '../lib/config'
 import {probeLinuxHost, requireLinuxHost} from '../lib/linux-host'
@@ -117,6 +118,8 @@ export default class Install extends BaseCommand {
       // Machine-side switches (CYAU-328, CYAU-329): only the value that turns them on is kept.
       ...(process.env.AUTOMATOR_REVIEW_READS_CODE === '1' ? {AUTOMATOR_REVIEW_READS_CODE: '1'} : {}),
       ...(process.env.AUTOMATOR_TESTER === '1' ? {AUTOMATOR_TESTER: '1'} : {}),
+      // CYAU-365: only the values that hold the cleanup back are kept; the default removes.
+      ...(cleanupMode() === 'on' ? {} : {AUTOMATOR_CLEANUP: cleanupMode()}),
     }
 
     const manager = serviceManager(platform)

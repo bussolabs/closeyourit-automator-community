@@ -112,6 +112,8 @@ export interface DaemonOptions {
   supporter?: (signal: AbortSignal) => Promise<void>
   /** CYAU-273 — one council pass per round, after the supporter: one project slice if one is due. */
   council?: (signal: AbortSignal) => Promise<void>
+  /** CYAU-365 — one cleanup pass per round, after the council: folders and test databases of concluded tickets. */
+  cleanup?: (signal: AbortSignal) => Promise<void>
   /** CYAU-289 — hang watchdog fed from this loop's event loop; stopped on shutdown. */
   watchdog?: HangWatchdogHandle
   /** CYAU-356 — an update waits for the free machine; default: the drain signal beside `lockFile`. */
@@ -127,12 +129,12 @@ export interface DaemonOptions {
 }
 
 /**
- * Runs a supporter or council pass holding the cycle lock, so the automatic update (which takes the same lock) never
- * restarts the service in the middle of its sessions. A busy lock skips the pass; nothing it does or throws
+ * Runs a supporter, council or cleanup pass holding the cycle lock, so the automatic update (which takes the same lock)
+ * never restarts the service in the middle of its sessions. A busy lock skips the pass; nothing it does or throws
  * reaches the ticket round, and the lock is released before `runOnce` takes it again.
  */
 async function runLockedPass(
-  name: 'supporter' | 'council',
+  name: 'supporter' | 'council' | 'cleanup',
   pass: (signal: AbortSignal) => Promise<void>,
   signal: AbortSignal,
   opts: Pick<DaemonOptions, 'lockFile' | 'label' | 'isAlive'>,
@@ -303,7 +305,7 @@ export async function runDaemon(opts: DaemonOptions): Promise<void> {
         }
 
         // CYAU-356: an update is waiting for the free machine. Nothing new starts — no supporter, no council, no
-        // round — and the cycle lock is not even taken, so the updater gets it as soon as the last round ends.
+        // cleanup, no round — and the cycle lock is not even taken, so the updater gets it as soon as the last round ends.
         const updatePending = (opts.updatePending ?? (() => updateDrainPending(updateDrainPath(opts.lockFile), {isAlive: opts.isAlive})))()
         if (updatePending) log('aggiornamento in attesa della macchina libera: nessun lavoro nuovo in questo giro')
 
@@ -313,6 +315,9 @@ export async function runDaemon(opts: DaemonOptions): Promise<void> {
 
         // A council pass never stops the round: it only proposes and votes; the server decides.
         if (opts.council && !blocked && !updatePending) await runLockedPass('council', opts.council, controller.signal, opts, log)
+
+        // CYAU-365: the cleanup holds the cycle lock too, so no ticket round runs while it removes folders.
+        if (opts.cleanup && !updatePending) await runLockedPass('cleanup', opts.cleanup, controller.signal, opts, log)
 
         if (playbook && !updatePending) {
           const result = await runOnce({

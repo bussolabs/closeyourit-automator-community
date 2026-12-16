@@ -2123,6 +2123,7 @@ export function buildTicketPreflight(options: BuildTicketPreflightOptions): Acti
                 ...(phase ? {phase} : {}),
                 base,
                 requirements: reviewRequirements(ticket),
+                ...(ticket.kind ? {ticketKind: ticket.kind} : {}),
                 // CYAU-279 — code, link and conditions of the card travel to the PR the delivery opens.
                 ...(ticket.url ? {ticketUrl: ticket.url} : {}),
                 ...(ticket.conditions ? {conditions: ticket.conditions} : {}),

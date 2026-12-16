@@ -273,6 +273,18 @@ describe('install', () => {
       expect(passed.env).not.toHaveProperty('AUTOMATOR_REVIEW_READS_CODE')
     })
 
+    it('saves the cleanup switch only when it holds the cleanup back (CYAU-365)', async () => {
+      process.env.AUTOMATOR_CLEANUP = 'dry-run'
+      try {
+        await run(Install, ['--playbook', '/tmp/pb.yml'])
+      } finally {
+        delete process.env.AUTOMATOR_CLEANUP
+      }
+
+      const passed = fake.manager.install.mock.calls[0][0] as {env: Record<string, string>}
+      expect(passed.env.AUTOMATOR_CLEANUP).toBe('dry-run')
+    })
+
     it('leaves both out of the unit when the install shell has none', async () => {
       await run(Install, ['--playbook', '/tmp/pb.yml'])
 

@@ -1,4 +1,4 @@
-import {spawnSync} from 'node:child_process'
+import {execFile, spawnSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
@@ -370,6 +370,28 @@ const DEFAULT_TIMEOUT_MS = 30_000
  * git is not started and the result says so: the callers already treat a failed command as «git cannot say».
  */
 export function runGuardedGit(args: readonly string[], workTree: string | null, options: GuardedGitOptions = {}): GuardedGitResult {
+  const prepared = prepareGit(args, workTree, options)
+  if (!prepared.spawn) return prepared
+  const {spawn, binary, argv, spawnOptions} = prepared
+  const result = spawn(binary, argv, spawnOptions)
+  // A timeout or a missing binary is only in `error`: kept in the detail, so a caller can tell a transient failure.
+  const stderr = result.error ? `${result.error.message}\n${result.stderr ?? ''}`.trim() : result.stderr ?? ''
+  return {status: result.status, stdout: result.stdout ?? '', stderr}
+}
+
+/** Large archives must not block lease renewals. Use the same layout and config guards as synchronous reads. */
+export async function readGuardedGit(args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
+  const prepared = prepareGit(args, cwd, {binary: '/usr/bin/git', pathEnv: '/usr/bin:/bin', maxBuffer: 16 * 1024 * 1024})
+  if (!prepared.spawn) throw new Error('Untrusted Git layout or configuration')
+  return new Promise((resolve, reject) => {
+    execFile(prepared.binary, prepared.argv, {...prepared.spawnOptions, signal}, (error, stdout) => {
+      if (error) reject(new Error('Cannot read Git snapshot'))
+      else resolve(stdout)
+    })
+  })
+}
+
+function prepareGit(args: readonly string[], workTree: string | null, options: GuardedGitOptions) {
   const spawn = options.spawn ?? (spawnSync as unknown as GuardedGitSpawn)
   const layout = workTree === null ? null : resolveGitLayout(workTree, options)
   if (workTree !== null && (layout === null || !pinCommonDir(layout))) {
@@ -398,8 +420,5 @@ export function runGuardedGit(args: readonly string[], workTree: string | null, 
     named = overrides
   }
 
-  const result = spawn(binary, [...GUARDED_GIT_CONFIG_ARGS, ...network, ...named, ...args], spawnOptions)
-  // A timeout or a missing binary is only in `error`: kept in the detail, so a caller can tell a transient failure.
-  const stderr = result.error ? `${result.error.message}\n${result.stderr ?? ''}`.trim() : result.stderr ?? ''
-  return {status: result.status, stdout: result.stdout ?? '', stderr}
+  return {spawn, binary, argv: [...GUARDED_GIT_CONFIG_ARGS, ...network, ...named, ...args], spawnOptions}
 }

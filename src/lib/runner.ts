@@ -1,3 +1,4 @@
+import {withProofEntry} from './regression-proof'
 import {type BrowserBlock, type BrowserReport} from './browser-tester'
 import {type TesterBlock, type TesterEngine, type TesterReport} from './tester'
 import * as fs from 'node:fs'
@@ -1547,7 +1548,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
               // CYAU-361 — any other stable number, found in the local copy, becomes `already-in-production`.
               const parsedResult = parseWorkflowResultDetailed(raw.stdout, workflowDelivery.executionPhase, measuredFacts(),
                                                                assignedReleaseVersion(effectiveAction))
-              const structured = parsedResult.value
+              let structured = parsedResult.value
               // The reviewer is the engine the server names (CYAU-226), on both paths (the diff review is run by the
               // cycle with the same selection). Without a name: the other runtime, or the same one when the machine
               // is set to same-engine review (CYRA-921).
@@ -1668,6 +1669,9 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
               // green on the delivered commit. The deterministic check precedes the cross-review: a red CI
               // goes back to the implementer without paying a reviewer, while an outage stays distinct from a defect.
               let verifiedSha: string | undefined
+              let proofSha: string | undefined
+              const proofChanged = (): boolean => Boolean(proofSha && (!ticketRun ||
+                observedHeadSha(ticketRun.authorizedCwd) !== proofSha || uncommittedFiles(ticketRun.authorizedCwd)?.length !== 0))
               // CYAU-339 — an agent that declares `blocked` delivered nothing: there is no proposal for the CI
               // gate or the phone test to check. Asking them anyway read the missing PR as a red check, spent
               // the correction rounds on it and told the server «red checks» instead of the agent's reason.
@@ -1676,7 +1680,18 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
                 const verification = await workflowDelivery.verify(structured, lifecycleSignal)
                 if (verification.status === 'passed') {
                   verifiedSha = verification.headSha
+                  if (verification.testEntry) {
+                    proofSha = verification.headSha
+                    if (!proofSha || !isRecord(structured.work_report) || structured.work_report.commit !== proofSha || proofChanged()) {
+                      lifecycleResult = {outcome: 'complete', runStatus: 'failure', errorCode: ErrorCodes.Gate.proofUnmeasurable}
+                      return
+                    }
+                    structured = withProofEntry(structured, verification.testEntry)
+                  }
                 } else {
+                  if (verification.errorCode === ErrorCodes.Gate.proofUnmeasurable) {
+                    await workflowDelivery.reportFailure?.(redactSecrets(verification.summary).slice(0, 500)).catch(() => undefined)
+                  }
                   if (verification.status === 'failed' && workflowDelivery.afterVerificationFailure) {
                     lifecycleResult = await workflowDelivery.afterVerificationFailure(verification.summary)
                     // CYAU-306 — red on the last allowed round: the local cycle is closed `blocked`, and before
@@ -1713,7 +1728,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
                   } else {
                     lifecycleResult = {
                       outcome: 'complete', runStatus: 'failure',
-                      errorCode: verification.status === 'failed' ? ErrorCodes.Gate.failed : ErrorCodes.Gate.unavailable,
+                      errorCode: verification.errorCode ?? (verification.status === 'failed' ? ErrorCodes.Gate.failed : ErrorCodes.Gate.unavailable),
                     }
                   }
                   return
@@ -1963,9 +1978,13 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
               const reviewAccepted = payload.review.status === 'accepted'
               // The PR stays draft during CI and review. Only the cross approval allows
               // promoting it; the finalization re-attests the same SHA before any server write.
+              if (proofChanged()) {
+                lifecycleResult = {outcome: 'complete', runStatus: 'failure', errorCode: ErrorCodes.Gate.proofUnmeasurable}
+                return
+              }
               if (reviewAccepted && workflowDelivery.finalize && verifiedSha) {
                 const finalized = await workflowDelivery.finalize(structured, verifiedSha, lifecycleSignal)
-                if (finalized.status !== 'passed') {
+                if (finalized.status !== 'passed' || (proofSha && (finalized.headSha !== proofSha || proofChanged()))) {
                   lifecycleResult = {
                     outcome: 'complete', runStatus: 'failure',
                     errorCode: finalized.status === 'failed' ? ErrorCodes.Gate.failed : ErrorCodes.Gate.unavailable,

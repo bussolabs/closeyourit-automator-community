@@ -529,7 +529,7 @@ describe('buildTicketPreflight — wiring operativo daemon/tick', () => {
       reviewDepth: 'diff',
       reviewMode: 'cross',
       // CYAU-279 — the card's conditions travel to the PR description; this candidate has no link.
-      conditions: ['Nessun doppio avvio'],
+      conditions: ['Nessun doppio avvio'], ticketKind: 'bug',
       // CYAU-281 — the phase travels to the cycle, so a phase a restart interrupted continues in its own folder.
       phase: 'autopilot',
     })

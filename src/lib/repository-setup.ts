@@ -217,11 +217,36 @@ export interface SetupOptions {
 }
 
 async function executeSetup(input: RepositorySetupInput, scratch: string, tools: string[], backend: StrongContainmentBackend): Promise<void> {
+  const {code, diagnostic} = await runIsolated(input, scratch, tools, backend)
+  if (code !== 0) throw new RepositorySetupError('command', `Exit ${code}: ${diagnostic}`)
+}
+
+/** Run a trusted reporter in an offline copy. Dependencies are mounted read-only and never copied back. */
+export async function runRegressionCheck(input: RepositorySetupInput, scratch: string, source: string): Promise<number | null> {
+  const tools = toolPaths(input, scratch)
+  const {code} = await runIsolated({...input, setup: {...input.setup, network: false}}, scratch, tools,
+    createStrongContainmentBackend(), source)
+  return code
+}
+
+async function runIsolated(
+  input: RepositorySetupInput, scratch: string, tools: string[], backend: StrongContainmentBackend, dependencies?: string,
+): Promise<{code: number | null; diagnostic: string}> {
   if (input.signal?.aborted) throw new RepositorySetupError('cancelled', 'Preparation cancelled')
   const available = await backend.available()
   if (!available.available) throw new RepositorySetupError('isolation', 'Strong containment is unavailable')
   // Mount entire runtime roots to make relative libraries available, while PATH contains only their bin folders.
   const args = setupSandboxArgs(input.cwd, scratch, input.setup.run, input.setup.network, tools)
+  if (dependencies) {
+    for (const dir of input.directories) {
+      const source = path.join(dependencies, dir)
+      const target = path.join(input.cwd, dir)
+      if (!fs.lstatSync(source, {throwIfNoEntry: false})) continue
+      assertDirectory(dependencies, dir, true)
+      if (fs.lstatSync(target, {throwIfNoEntry: false})) throw new RepositorySetupError('isolation', 'Tracked dependency directory')
+      args.splice(args.indexOf('--chdir'), 0, '--ro-bind', source, target)
+    }
+  }
   const handle = await backend.prepare({cmd: '/usr/bin/bwrap', args, cwd: input.cwd, timeoutMs: input.setup.timeout * 1000, limits: buildLimits(os.availableParallelism())})
   let timedOut = false
   let diagnostic = ''
@@ -259,7 +284,7 @@ async function executeSetup(input: RepositorySetupInput, scratch: string, tools:
   }
   if (input.signal?.aborted) throw new RepositorySetupError('cancelled', 'Preparation cancelled')
   if (timedOut) throw new RepositorySetupError('timeout', `Exceeded ${input.setup.timeout} seconds`)
-  if (code !== 0) throw new RepositorySetupError('command', `Exit ${code}: ${diagnostic}`)
+  return {code, diagnostic}
 }
 
 /** A kernel lock releases on crash; closing stdin releases it after the callback. No stale success marker. */
