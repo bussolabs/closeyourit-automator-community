@@ -75,6 +75,20 @@ attuali, si ferma e chiede chiarimenti sul ticket se le richieste si contraddico
 e lascia all’app la chiusura delle discussioni. Se la selezione è incompleta, duplicata o supera
 48 KiB di JSON dopo la codifica, il tentativo non parte con una lista parziale.
 
+### Cronologia del tentativo
+
+Solo con `conversation_enabled: true` nella presa in carico, la macchina conserva in memoria i messaggi
+visibili della sessione principale Claude o Codex. Segnala le omissioni e conserva i nomi noti degli
+strumenti. Esclude istruzioni generate, ragionamento interno, argomenti e risultati degli strumenti.
+Oscura i messaggi con dati riservati riconoscibili. Il filtro non può riconoscere ogni dato personale
+nel testo libero.
+
+Prima dell’esito, anche in caso di errore, invia la cronologia a
+`POST /api/v1/agent_attempts/:id/conversation`. Ogni invio sostituisce il precedente per quel tentativo.
+Al massimo 500 messaggi, 8.000 caratteri ciascuno e 256 KiB totali, privilegiando la parte finale.
+Il server gestisce accesso e conservazione. Se l’invio fallisce, il lavoro prosegue dopo un massimo
+di 5 secondi. Nessun recupero dal disco dopo un riavvio.
+
 ### Stima dei consumi Codex
 
 Tariffe standard USD per milione di token, verificate il 23 novembre 2026 sulla

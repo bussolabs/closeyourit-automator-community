@@ -1,3 +1,4 @@
+import {type ConversationSnapshot} from './attempt-conversation'
 import {matchesOpenProposal} from './remote-quality-gate'
 import {browserCriteria, browserTesterDelivery} from './browser-tester'
 import {testerCriteria, testerEnabled} from './tester'
@@ -214,6 +215,7 @@ export type TicketLeaseAcquireResult =
       deliverAttempt?: (payload: AttemptDelivery) => Promise<AttemptDeliveryResult>;
       // Says on the attempt why the machine leaves the ticket without delivering. Best-effort.
       reportFailure?: (reason: string, pending?: PendingReview) => Promise<void>;
+      sendConversation?: (snapshot: ConversationSnapshot, signal?: AbortSignal) => Promise<boolean>;
       sendLiveEvents?: (records: LiveRecord[]) => Promise<LiveEventsSendResult>;
       // Host-first (CYAU-87): the authoritative phase + the profile fingerprint signed in the post-claim lease, for the
       // DRIFT-CHECK (twin ↔ server) before running the skill.
@@ -274,7 +276,7 @@ interface TicketLeaseStore {
 }
 
 export interface TicketLeaseProviderOptions {
-  client?: Pick<AutomatorClient, 'acquireLease' | 'claimTicketQueue' | 'renewLease' | 'releaseLease' | 'deliverAttempt' | 'reportAttemptFailure' | 'sendLiveEvents'>
+  client?: Pick<AutomatorClient, 'acquireLease' | 'claimTicketQueue' | 'renewLease' | 'releaseLease' | 'deliverAttempt' | 'reportAttemptFailure' | 'sendLiveEvents' | 'sendConversation'>
   store?: TicketLeaseStore
   now?: () => Date
   runId?: () => string
@@ -1290,7 +1292,7 @@ export function makeTicketLeaseProvider(secrets: Secrets, options: TicketLeasePr
     update: (lease) => void saveLeaseIfHeld(lease),
     remove: (lease) => removeLeaseIfHeld(lease.ticket, lease.run_id),
   }
-  const client = (): Pick<AutomatorClient, 'acquireLease' | 'claimTicketQueue' | 'renewLease' | 'releaseLease' | 'deliverAttempt' | 'reportAttemptFailure' | 'sendLiveEvents'> | null => {
+  const client = (): Pick<AutomatorClient, 'acquireLease' | 'claimTicketQueue' | 'renewLease' | 'releaseLease' | 'deliverAttempt' | 'reportAttemptFailure' | 'sendLiveEvents' | 'sendConversation'> | null => {
     if (options.client) return options.client
     if (!secrets.sync || !hasOperationalHostIdentity(secrets)) return null
     return makeClient(secrets.sync, globalThis.fetch, secrets.host.token)
@@ -1303,7 +1305,7 @@ export function makeTicketLeaseProvider(secrets: Secrets, options: TicketLeasePr
    * held without knowing how to use it is worse than no lease. Only then are renewal and release built.
    */
   const finalize = async (input: {
-    api: Pick<AutomatorClient, 'renewLease' | 'releaseLease' | 'deliverAttempt' | 'reportAttemptFailure' | 'sendLiveEvents'>
+    api: Pick<AutomatorClient, 'renewLease' | 'releaseLease' | 'deliverAttempt' | 'reportAttemptFailure' | 'sendLiveEvents' | 'sendConversation'>
     hostId: string
     actionName: string
     ticket: TicketDetail
@@ -1397,6 +1399,10 @@ export function makeTicketLeaseProvider(secrets: Secrets, options: TicketLeasePr
           // (undetermined) is the only honest outcome and is now distinguishable in the log.
           return current ? current.deliverAttempt(remote.attempt_id!, payload) : {outcome: 'unavailable' as const}
         },
+        ...(remote.conversation_enabled === true ? {
+          sendConversation: async (snapshot: ConversationSnapshot, signal?: AbortSignal) =>
+            client()?.sendConversation(remote.attempt_id!, snapshot, signal) ?? false,
+        } : {}),
         sendLiveEvents: async (records: LiveRecord[]) => {
           const current = client()
           return current ? current.sendLiveEvents(remote.attempt_id!, records) : {outcome: 'unavailable' as const}
@@ -2189,6 +2195,7 @@ export function buildTicketPreflight(options: BuildTicketPreflightOptions): Acti
               ...(acquired.reviewer ? {reviewer: acquired.reviewer} : {}),
               ...(acquired.reviewerModel ? {reviewerModel: acquired.reviewerModel} : {}),
               deliver: acquired.deliverAttempt,
+              ...(acquired.sendConversation ? {sendConversation: acquired.sendConversation} : {}),
               ...(acquired.sendLiveEvents ? {sendLiveEvents: acquired.sendLiveEvents} : {}),
               ...(acquired.reportFailure ? {reportFailure: acquired.reportFailure} : {}),
               ...(deliversPr && ticketRun?.verifyWorkflowDelivery ? {

@@ -2982,6 +2982,28 @@ describe('preflight ticket lease', () => {
     expect(store.save).not.toHaveBeenCalled()
   })
 
+  it.each([true, false])('binds conversation delivery to the claimed attempt only if enabled (%s)', async (enabled) => {
+    const client = {
+      claimTicketQueue: vi.fn(async () => ({
+        outcome: 'acquired' as const,
+        lease: {ticket: 'CYAU-34', host_id: 'host-1', run_id: 'run-1', expires_at: '2026-07-14T11:00:00Z',
+          attempt_id: 'at1', conversation_enabled: enabled},
+      })),
+      sendConversation: vi.fn(async () => true),
+      acquireLease: vi.fn(), renewLease: vi.fn(), releaseLease: vi.fn(),
+    }
+    const provider = makeTicketLeaseProvider(
+      {host: {id: 'host-1', token: 'cyi_ah_valid'}} as Secrets,
+      {client, store: {save: vi.fn(), update: vi.fn(), remove: vi.fn()}, runId: () => 'run-1'},
+    )
+    const acquired = await provider.acquire('worker', ticket, {selectionToken: 'opaque'})
+    if (acquired.outcome !== 'acquired') throw new Error('claim failed')
+    if (!enabled) return expect(acquired.sendConversation).toBeUndefined()
+    const body = {messages: [{role: 'assistant' as const, text: 'Tests passed'}], truncated: false}
+    await acquired.sendConversation?.(body)
+    expect(client.sendConversation).toHaveBeenCalledWith('at1', body, undefined)
+  })
+
   it.each([1, 900])(
     'queue claim uses the agent timeout %i and then renews/releases on the legacy lease endpoints',
     async (agentTtl) => {

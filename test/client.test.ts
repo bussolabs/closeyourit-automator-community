@@ -956,3 +956,39 @@ describe('sendLiveEvents', () => {
     await expect(makeClient(cfg, network, 'cyi_ah_host').sendLiveEvents('at1', records)).resolves.toEqual({outcome: 'unavailable'})
   })
 })
+
+describe('attempt conversation capability and upload', () => {
+  const snapshot = {messages: [{role: 'assistant' as const, text: 'Tests passed'}], truncated: false}
+  it.each([true, false, 'true', undefined])('opts in only on a literal true: %s', async (enabled) => {
+    const {fn} = fakeFetch({ok: true, json: {data: {ticket: 'CYAU-283', host_id: 'h1', expires_at: 'later', attempt_id: 'at1', conversation_enabled: enabled}}})
+    const result = await makeClient(cfg, fn, 'cyi_ah_host').claimTicketQueue({selection_token: 'x', host_id: 'h1', run_id: 'r1', ttl_seconds: 30})
+    expect(result.lease?.conversation_enabled).toBe(enabled === true ? true : undefined)
+  })
+
+  it('retries a transient failure with identical bytes and does not follow redirects', async () => {
+    const {fn, calls} = fakeFetch({ok: false, status: 503})
+    expect(await makeClient(cfg, fn, 'cyi_ah_host').sendConversation('at/1', snapshot)).toBe(false)
+    expect(calls).toHaveLength(2)
+    expect(calls[0].url).toBe('https://app.closeyour.it/api/v1/agent_attempts/at%2F1/conversation')
+    for (const call of calls) expect(call.opts).toMatchObject({method: 'POST', redirect: 'manual', body: JSON.stringify(snapshot)})
+  })
+
+  it('sends one complete snapshot and refuses invalid or cancelled uploads', async () => {
+    const {fn, calls} = fakeFetch({ok: true, status: 201})
+    const client = makeClient(cfg, fn, 'cyi_ah_host')
+    for (const messages of [[], Array(501).fill(snapshot.messages[0]), [{role: 'assistant', text: '😀'.repeat(65536)}]]) {
+      expect(await client.sendConversation('at1', {messages, truncated: false})).toBe(false)
+    }
+    expect(await client.sendConversation('at1', snapshot, AbortSignal.abort())).toBe(false)
+    expect(await client.sendConversation('at1', snapshot)).toBe(true)
+    expect(calls).toHaveLength(1)
+  })
+
+  it('never sends without host credentials or retries a refusal', async () => {
+    const {fn, calls} = fakeFetch({ok: false, status: 403})
+    expect(await makeClient(cfg, fn).sendConversation('at1', snapshot)).toBe(false)
+    expect(calls).toHaveLength(0)
+    expect(await makeClient(cfg, fn, 'cyi_ah_host').sendConversation('at1', snapshot)).toBe(false)
+    expect(calls).toHaveLength(1)
+  })
+})

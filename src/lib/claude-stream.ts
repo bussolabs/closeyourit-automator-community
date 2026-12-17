@@ -17,6 +17,7 @@ export interface ClaudeStreamHandlers {
   /** Complete top-level records, before any output capture limit. */
   onRecord?: (line: string) => void
   onOutput: (text: string) => void
+  onOmitted?: () => void
   onEvent: (event: Record<string, unknown>) => void
 }
 
@@ -60,6 +61,7 @@ export function createClaudeStreamReader(
     while (index !== -1) {
       const piece = text.slice(start, index)
       if (!dropping && pendingBytes + Buffer.byteLength(piece) <= maxLineBytes) emit(`${pending}${piece}`, '\n')
+      else handlers.onOmitted?.()
       pending = ''
       pendingBytes = 0
       dropping = false
@@ -88,7 +90,8 @@ export function createClaudeStreamReader(
       if (ended) return
       feed(decoder.end())
       ended = true
-      if (!dropping && pending !== '') emit(pending, '')
+      if (dropping) handlers.onOmitted?.()
+      else if (pending !== '') emit(pending, '')
       pending = ''
     },
   }

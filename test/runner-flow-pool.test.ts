@@ -1007,6 +1007,45 @@ describe('runOnce — atomic queue take-over (CYAU-169)', () => {
     expect(existed).toEqual([false])
   })
 
+  it.each(['claude', 'codex'] as const)('sends a private %s history before reporting failure even when upload fails', async (engine) => {
+    const p = paths()
+    seedDue(p.stateFile, ['q'])
+    const order: string[] = []
+    const runtime: AgentRuntime = {
+      id: 'fake',
+      healthCheck: async () => ({available: true}),
+      execute: (_name, _action, context) => {
+        context.onStreamEvent?.(engine === 'claude'
+          ? {type: 'assistant', message: {content: [{type: 'text', text: 'Working'}]}}
+          : {type: 'item.completed', item: {type: 'agent_message', text: 'Working'}})
+        const logPath = path.join(dir, 'attempt-failure.log')
+        fs.writeFileSync(logPath, 'private tool output')
+        return {result: Promise.resolve({...ok(), logPath, status: 'failure' as const, exitCode: 1}), cancel: () => undefined}
+      },
+    }
+    const {claimQueue} = claimSource(['CYAU-9'])
+    const workflowDelivery = {
+      executionPhase: 'triage' as const, attemptId: 'at1', ticketCode: 'CYAU-9',
+      deliver: vi.fn(),
+      reportFailure: vi.fn(async () => { order.push('failure') }),
+      sendConversation: vi.fn(async (_body: unknown) => {
+        order.push('conversation')
+        throw new Error('offline')
+      }),
+    }
+    await runOnce({
+      playbook: PlaybookSchema.parse({version: 1, actions: {q: {schedule: 'every 1m', type: engine, run: 'private prompt'}}}),
+      playbookDir: dir, now, ...p, runtime, skillsMode: true, flowMaxParallel: 1,
+      ticketQueues: {q: target}, claimQueue, authorizedCwds: {q: dir},
+      preflight: async () => ({outcome: 'admit' as const, state: 'ready' as const, reason: 'ok', audit: [], workflowDelivery}),
+    })
+    expect(order).toEqual(['conversation', 'failure'])
+    const body = JSON.stringify(workflowDelivery.sendConversation.mock.calls)
+    expect(body).toContain('Working')
+    expect(body).not.toContain('private prompt')
+    expect(JSON.stringify(workflowDelivery.reportFailure.mock.calls)).not.toContain('private tool output')
+  })
+
   it('sends the live steps to the attempt, the last ones before the delivery closes it', async () => {
     const p = paths()
     seedDue(p.stateFile, ['q'])
@@ -1029,6 +1068,10 @@ describe('runOnce — atomic queue take-over (CYAU-169)', () => {
         order.push('deliver')
         return {outcome: 'ok' as const, status: 200}
       }),
+      sendConversation: vi.fn(async (_body: unknown) => {
+        order.push('conversation')
+        return true
+      }),
       sendLiveEvents: vi.fn(async (records: unknown[]) => {
         order.push('send')
         sent.push(records)
@@ -1043,6 +1086,10 @@ describe('runOnce — atomic queue take-over (CYAU-169)', () => {
       preflight: async () => ({outcome: 'admit' as const, state: 'ready' as const, reason: 'ok', audit: [], workflowDelivery}),
     })
 
+    const history = JSON.stringify(workflowDelivery.sendConversation.mock.calls)
+    expect(history).toContain('Read')
+    expect(history).not.toContain('app.rb')
+    expect(order.indexOf('conversation')).toBeLessThan(order.indexOf('deliver'))
     expect(sent.flat()).toEqual([expect.objectContaining({seq: 1, event: {kind: 'file_read', path: 'app.rb'}})])
     expect(order.indexOf('send')).toBeLessThan(order.indexOf('deliver'))
   })

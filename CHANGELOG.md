@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.78.0] - 2026-12-17
+
+### Added
+
+- **Conversazione del tentativo inviata al ticket.** Se il server lo abilita, la macchina invia la cronologia filtrata della sessione Claude o Codex, anche in caso di errore. I dati degli strumenti restano esclusi e le omissioni sono indicate. (CYAU-283)
+
 ## [0.77.1] - 2026-12-17
 
 ### Security

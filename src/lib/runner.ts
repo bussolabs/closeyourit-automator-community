@@ -1,4 +1,5 @@
 import {withProofEntry} from './regression-proof'
+import {AttemptConversation, type ConversationSnapshot} from './attempt-conversation'
 import {type BrowserBlock, type BrowserReport} from './browser-tester'
 import {type TesterBlock, type TesterEngine, type TesterReport} from './tester'
 import * as fs from 'node:fs'
@@ -220,6 +221,7 @@ export interface WorkflowDelivery {
   /** CYAU-228 — the OpenRouter model OpenCode reviews with. */
   reviewerModel?: string
   deliver(payload: AttemptDelivery): Promise<AttemptDeliveryResult>
+  sendConversation?(snapshot: ConversationSnapshot, signal?: AbortSignal): Promise<boolean>
   /** CYAU-282 — sends the session's live steps to the attempt while it runs. */
   sendLiveEvents?(records: LiveRecord[]): Promise<LiveEventsSendResult>
   /** Says on the attempt why the machine leaves the ticket before the session starts. Best-effort. */
@@ -1350,7 +1352,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
           ? openPulseWriter(pulsePath(pulseRunId, path.join(path.dirname(opts.stateFile), 'pulse')))
           : undefined
         const acpLive = effectiveAction.type === 'acp' ? createAcpLiveMapper() : undefined
-        const onStreamEvent = liveSpool && sessionCwd
+        const onLiveEvent = liveSpool && sessionCwd
           ? (event: Record<string, unknown>) => {
             const options = {cwd: sessionCwd, includeCode: liveSender?.includeCode ?? false}
             const events = acpLive ? acpLive(event, options) : liveEventsFromClaude(event, options)
@@ -1359,6 +1361,18 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
             liveSender?.push(written)
           }
           : undefined
+        // CYAU-283: keep the attempt's redacted history separate from the live feed and local logs.
+        const sendConversation = workflowDelivery?.sendConversation
+        const engine = effectiveAction.type
+        const history = claimedTicket && sendConversation && (engine === 'claude' || engine === 'codex')
+          ? new AttemptConversation()
+          : undefined
+        const onStreamEvent = history && (engine === 'claude' || engine === 'codex')
+          ? (event: Record<string, unknown>) => {
+            history.record(engine, event)
+            onLiveEvent?.(event)
+          }
+          : onLiveEvent
         const conversationBase = conversationStore && conversationTicket && conversationPhase && sessionCwd &&
           // CYAU-288 — an ACP session is not resumed: it always starts a new conversation.
           effectiveAction.type !== 'shell' && effectiveAction.type !== 'acp' && effectiveAction.skill
@@ -1455,6 +1469,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
           const githubToken = !replay && claimedTicket && opts.githubToken
             ? await opts.githubToken(claimedTicket, workflowDelivery?.executionPhase)
             : undefined
+          if (!replay && history && (engine === 'claude' || engine === 'codex')) history.start(engine)
           pulse?.open()
           execution = await executeRuntime(replay ? reviewReplay(runtime, replay) : runtime, name, attemptAction, {
             playbookDir: opts.playbookDir,
@@ -1469,6 +1484,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
             signal: opts.signal,
             authorizedCwd: sessionCwd,
             ...(onStreamEvent ? {onStreamEvent} : {}),
+            ...(history ? {onStreamOmitted: () => history.dropped()} : {}),
             ...(conversation ? {conversation} : {}),
             ...(onConversationStarted ? {onConversationStarted} : {}),
           }, executionLease, async (sessionRaw, lifecycleSignal, leaseLost) => {
@@ -1476,6 +1492,11 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
             pulse?.close()
             // The app takes steps only while the attempt runs: the last ones leave before the delivery closes it.
             await liveSender?.drain()
+            if (!replay && history && sendConversation && !leaseLost() && !lifecycleSignal?.aborted) {
+              history.finish(sessionRaw.status)
+              const sent = await sendConversation(history.snapshot(), lifecycleSignal).catch(() => false)
+              if (!sent) appendLogFooter(sessionRaw.logPath, {conversation_upload: 'unavailable'})
+            }
             let raw = sessionRaw
             // CYAU-353 — the correction is kept only when it ended well, its result can be read and the work is the
             // one it found. Otherwise the run goes on with the result it could not read, exactly as before: the
@@ -2166,7 +2187,8 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
       // pause, a shutdown and a lost lease keep their own path: none of them is a failure of the work.
       if (workflowDelivery?.reportFailure && !deliveryRecord && execution.result.status !== 'success' &&
           !quotaResetAt && !execution.leaseLost && !opts.signal?.aborted) {
-        const tail = redactSecrets(readLogTail(execution.result.logPath)).replace(/\s+/gu, ' ').trim().slice(-300)
+        // The raw diagnostic tail can contain tool arguments withheld from the conversation.
+        const tail = workflowDelivery.sendConversation ? '' : redactSecrets(readLogTail(execution.result.logPath)).replace(/\s+/gu, ' ').trim().slice(-300)
         const reason = `session ended without a delivery: status=${execution.result.status}, ` +
           `error=${execution.result.errorCode ?? 'none'}, exit=${execution.result.exitCode ?? 'none'}` +
           (tail ? `; log tail: ${tail}` : '')

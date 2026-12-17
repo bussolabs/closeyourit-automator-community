@@ -1,3 +1,4 @@
+import {CONVERSATION_BYTES, type ConversationSnapshot} from './attempt-conversation'
 import type {BrowserBlock} from './browser-tester'
 import {type TesterBlock} from './tester'
 import {isHostToken, isOrgToken, isUserToken, type SyncConfig} from './config'
@@ -270,6 +271,7 @@ export interface Lease {
   run_id?: string
   agent?: string
   attempt_id?: string
+  conversation_enabled?: true
   execution_phase?: ExecutionPhase
   profile_digest?: string
   /**
@@ -497,6 +499,7 @@ export interface AutomatorClient {
   deliverAttempt(attemptId: string, payload: AttemptDelivery): Promise<AttemptDeliveryResult>
   // Tells the server the attempt ended on the machine without a delivery, and why. Best-effort: true only on 2xx.
   reportAttemptFailure(attemptId: string, reason: string, pending?: PendingReview): Promise<boolean>
+  sendConversation(attemptId: string, snapshot: ConversationSnapshot, signal?: AbortSignal): Promise<boolean>
   /** CYAU-282 — the agent's steps while the attempt runs, in numbered batches the app stores once. */
   sendLiveEvents(attemptId: string, records: LiveRecord[]): Promise<LiveEventsSendResult>
 }
@@ -521,6 +524,7 @@ function parseLease(body: unknown): Lease | null {
   if (str(d.run_id)) lease.run_id = d.run_id
   if (str(d.agent)) lease.agent = d.agent
   if (str(d.attempt_id)) lease.attempt_id = d.attempt_id
+  if (lease.attempt_id && d.conversation_enabled === true) lease.conversation_enabled = true
   if (isExecutionPhase(d.execution_phase)) lease.execution_phase = d.execution_phase
   if (str(d.profile_digest)) lease.profile_digest = d.profile_digest
   // CYAU-176 — a value outside the two known ones is discarded, not guessed: the host would be deciding
@@ -954,6 +958,28 @@ export function makeClient(cfg: SyncConfig,fetchFn: FetchFn = globalThis.fetch, 
       } catch {
         return false
       }
+    },
+
+    async sendConversation(attemptId, snapshot, signal) {
+      if (!opHeaders || !snapshot.messages.length || snapshot.messages.length > 500) return false
+      const body = JSON.stringify(snapshot)
+      if (Buffer.byteLength(body) > CONVERSATION_BYTES) return false
+      // Only a transient failure gets a second try. Never redirect a private snapshot.
+      const timeout = AbortSignal.timeout(5000)
+      const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout
+      for (let attempt = 0; attempt < 2 && !deadline.aborted; attempt++) {
+        try {
+          const res = await fetchFn(`${base}/api/v1/agent_attempts/${encodeURIComponent(attemptId)}/conversation`, {
+            method: 'POST', headers: opHeaders, body, redirect: 'manual', signal: deadline,
+          })
+          await res.body?.cancel().catch(() => undefined)
+          if (res.ok) return true
+          if (res.status < 500 && res.status !== 408) return false
+        } catch {
+          // No response details or request content in the log.
+        }
+      }
+      return false
     },
 
     async sendLiveEvents(attemptId, records) {

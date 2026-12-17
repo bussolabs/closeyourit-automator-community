@@ -1643,6 +1643,14 @@ describe('runAction with a Codex conversation', () => {
     }
   }
 
+  it('exposes Codex events without changing the last message or the session id', async () => {
+    const seen: string[] = []
+    const {spawn} = codexSpawn(stream, result)
+    const outcome = await run(spawn, {onStreamEvent: (event: {type: string}) => seen.push(event.type)})
+    expect(seen).toContain('item.completed')
+    expect(outcome.stdout).toBe(result)
+  })
+
   it('announces the conversation name as soon as it arrives and reads the result from the file', async () => {
     const started: string[] = []
     const {spawn, calls} = codexSpawn(stream, result)

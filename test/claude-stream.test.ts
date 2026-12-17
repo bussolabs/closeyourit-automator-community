@@ -14,6 +14,17 @@ function collect(maxLineBytes?: number) {
 const RESULT = '{"type":"result","subtype":"success","is_error":false,"result":"done","total_cost_usd":0.1}'
 
 describe('createClaudeStreamReader', () => {
+  it('notifies once per oversized record across chunks, including at EOF', () => {
+    let count = 0
+    const reader = createClaudeStreamReader({
+      onOutput: () => undefined, onEvent: () => undefined, onOmitted: () => { count++ },
+    }, 3)
+    reader.push('1234\n1234')
+    reader.push('56\n1234')
+    reader.end()
+    expect(count).toBe(3)
+  })
+
   it('passes only the result line to the output and every other event to the callback', () => {
     const {reader, events, text} = collect()
     reader.push('{"type":"system","subtype":"init"}\n{"type":"assistant","message":{}}\n')

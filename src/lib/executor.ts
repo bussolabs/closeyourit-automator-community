@@ -182,11 +182,12 @@ export interface RunContext {
   containmentCleanupMs?: number
   containmentMaxCleanupMs?: number
   /**
-   * CYAU-282 — receives every stream-json event of a claude action while it runs. Passing it switches the
+   * Receives Claude or Codex events during a session. Passing it switches the Claude
    * session to `stream-json`; stdout and the log still get only the result line. It informs and cannot fail
    * the session: a throwing handler is ignored.
    */
   onStreamEvent?: (event: Record<string, unknown>) => void
+  onStreamOmitted?: () => void
   /**
    * CYAU-285 — the conversation an agent session starts (with the name Claude is given) or resumes. Codex
    * honours it only in a phase skill session, where its `--json` events carry the name it chose.
@@ -456,6 +457,7 @@ function spawnCollect(
     containmentCleanupMs?: number
     containmentMaxCleanupMs?: number
     /** stdout is a Claude stream-json: events go here, only the result line goes on as stdout (CYAU-282). */
+    onStreamOmitted?: () => void
     streamEvents?: (event: Record<string, unknown>) => void
     /** The stream events are written to the log too (Codex `--json`, CYAU-285). */
     logStreamEvents?: boolean
@@ -639,6 +641,7 @@ function spawnCollect(
         onRecord: (line) => {
           if (options.quotaRuntime) quotaLimit ??= detectQuotaLimit(line, options.now ?? new Date(), undefined, options.quotaRuntime) ?? undefined
         },
+        onOmitted: options.onStreamOmitted,
         onOutput: (text) => { if (streamEvents) capture(text, 'stdout') },
         onEvent: (event) => {
           // Events remain diagnostic logs; quota evidence was collected before the log cap.
@@ -984,6 +987,7 @@ export async function runAction(name: string, action: Action, ctx: RunContext): 
       codexThread = read.threadId
       ctx.onConversationStarted?.(read.threadId)
     }
+    ctx.onStreamEvent?.(event)
   }
   const streamEvents = stream ? ctx.onStreamEvent : lastMessageFile ? codexEvents : undefined
   // CYAU-288 — the ACP dialogue: every permission request is judged by the command policy and the guardrail hooks,
