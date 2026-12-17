@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.77.1] - 2026-12-17
+
+### Security
+
+- **Corretta una vulnerabilità grave nella libreria dello strumento dei test.** La libreria, usata solo per far girare i test, passa alla versione che chiude il difetto; il programma installato sulle macchine non cambia. (CYAU-381)
+
 ## [0.77.0] - 2026-12-16
 
 ### Added
