@@ -277,6 +277,11 @@ const SAFE_SERVICE_ENV = new Set([
   'AUTOMATOR_TESTER',
   // Cleanup of concluded tickets (CYAU-365): `dry-run` or `off`, only ever narrows what the daemon removes.
   'AUTOMATOR_CLEANUP',
+  // OpenCode on the local model gateway (CYAU-288): which engine the machine installs, the gateway address and model.
+  // None is a secret: the gateway key stays in the credential store.
+  'AUTOMATOR_WORK_ENGINE',
+  'AUTOMATOR_OPENCODE_BASE_URL',
+  'AUTOMATOR_OPENCODE_MODEL',
 ])
 
 /** Deterministic quoting of the systemd subset emitted by Automator. `%` is always made literal. */

@@ -6,7 +6,7 @@ import {
   acpGuardrailHooks, acpPrompt, type AcpToolRequest, buildAcpArgv, createAcpDialogue, judgeToolRequest, readToolRequest,
   runGuardrailHook,
 } from '../src/lib/acp'
-import {OPENCODE_PROFILE} from '../src/lib/acp-agents'
+import {OPENCODE_PROFILE, opencodeGatewayKey, opencodeProfile} from '../src/lib/acp-agents'
 import {composeRetryRun} from '../src/lib/claude'
 import {isWorkEngineId, reviewImplementer} from '../src/lib/route'
 import {type AcpActionT, PlaybookSchema} from '../src/lib/schema'
@@ -140,6 +140,67 @@ describe('OpenCode profile', () => {
 
   it('takes the model from the action, and none means none', () => {
     expect(OPENCODE_PROFILE.model(acpAction({run: 'x', model: 'moonshotai/kimi-k2'}))).toBe('moonshotai/kimi-k2')
+  })
+})
+
+describe('OpenCode profile on the local model gateway', () => {
+  const local = opencodeProfile({
+    localBaseUrl: 'https://ai.example.test/v1', workModel: 'vlm-fast', env: {AUTOMATOR_OPENCODE_API_KEY: 'sk-local-test'},
+  })
+
+  it('works with the machine model, not the OpenRouter one the server names', () => {
+    expect(local.model(acpAction({run: 'x', model: 'moonshotai/kimi-k2'}))).toBe('vlm-fast')
+  })
+
+  it('reaches only the gateway host, not OpenRouter', () => {
+    expect(local.domains).toEqual(['ai.example.test'])
+    const domains = buildAcpArgv(acpAction({run: 'x'}), local, '/w')
+      .find((arg) => arg.startsWith('permissions.automator-acp.network.domains=')) ?? ''
+    expect(domains).toContain('"ai.example.test"="allow"')
+    expect(domains).not.toContain('openrouter.ai')
+  })
+
+  it('uses the gateway key of the machine, and none means none', () => {
+    expect(local.credential()).toBe('sk-local-test')
+    expect(opencodeProfile({localBaseUrl: 'https://ai.example.test/v1', workModel: 'vlm-fast', env: {}, storedKey: () => undefined})
+      .credential())
+      .toBeUndefined()
+  })
+
+  it('reads the gateway key from the credential store when the environment has none', () => {
+    const stored = opencodeProfile({
+      localBaseUrl: 'https://ai.example.test/v1', workModel: 'vlm-fast', env: {}, storedKey: () => 'sk-stored-test',
+    })
+    expect(stored.credential()).toBe('sk-stored-test')
+    const both = opencodeProfile({
+      localBaseUrl: 'https://ai.example.test/v1', workModel: 'vlm-fast',
+      env: {AUTOMATOR_OPENCODE_API_KEY: 'sk-local-test'}, storedKey: () => 'sk-stored-test',
+    })
+    expect(both.credential()).toBe('sk-local-test')
+  })
+
+  it('tells doctor the same key a session gets: environment first, then the credential store', () => {
+    expect(opencodeGatewayKey({AUTOMATOR_OPENCODE_API_KEY: ' sk-env '}, () => 'sk-stored')).toBe('sk-env')
+    expect(opencodeGatewayKey({}, () => 'sk-stored')).toBe('sk-stored')
+    expect(opencodeGatewayKey({AUTOMATOR_OPENCODE_API_KEY: ' '}, () => undefined)).toBeUndefined()
+  })
+
+  it('points OpenCode at the gateway as its only provider, still asking before every action', () => {
+    const env = local.env({model: 'vlm-fast', credential: 'sk-local-test'})
+    const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? '{}') as {
+      enabled_providers: string[]; model: string; permission: Record<string, string>
+      provider: Record<string, {npm: string; options: {baseURL: string; apiKey: string}; models: Record<string, unknown>}>
+    }
+    expect(config.enabled_providers).toEqual(['dgx'])
+    expect(config.model).toBe('dgx/vlm-fast')
+    expect(config.provider.dgx.npm).toBe('@ai-sdk/openai-compatible')
+    expect(config.provider.dgx.options.baseURL).toBe('https://ai.example.test/v1')
+    expect(config.provider.dgx.options.apiKey).toBe('{env:AUTOMATOR_OPENCODE_API_KEY}')
+    expect(Object.keys(config.provider.dgx.models)).toEqual(['vlm-fast'])
+    expect(config.permission['*']).toBe('ask')
+    expect(env.AUTOMATOR_OPENCODE_API_KEY).toBe('sk-local-test')
+    expect(env.OPENROUTER_API_KEY).toBeUndefined()
+    expect(env.OPENCODE_CONFIG_CONTENT).not.toContain('sk-local-test')
   })
 })
 

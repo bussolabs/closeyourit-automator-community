@@ -190,7 +190,16 @@ OpenCode può anche **lavorare** i ticket (CYAU-288), con il motore `acp`: l'aut
 dentro la sandbox di Codex e gli parla con l'Agent Client Protocol. Il motore si accende solo quando il server
 manda `work_engine: opencode` con il lavoro; per `setup` e `doctor` la macchina lo dichiara con
 `AUTOMATOR_WORK_ENGINE=opencode` (rende obbligatori OpenCode e Codex). Il modello è quello che il server nomina per il
-ticket, altrimenti `AUTOMATOR_OPENCODE_MODEL`; senza modello o senza chiave la sessione non parte. OpenCode è
+ticket, altrimenti `AUTOMATOR_OPENCODE_MODEL`; senza modello o senza chiave la sessione non parte. Sulle macchine
+OpenCode usa il modello locale dei DGX Spark, senza costo a token: `AUTOMATOR_OPENCODE_BASE_URL` è l'indirizzo del
+gateway (con `/v1`, es. `https://ai.example.com/v1`), `AUTOMATOR_OPENCODE_MODEL` il modello servito lì (es.
+`vlm-fast`) e la chiave virtuale LiteLLM della macchina sta nel Secret Service (service
+`it.closeyour.automator.opencode`, account `gateway`), mai nella unit: la si salva come utente del servizio con
+`cyi secrets get AUTOMATOR_OPENCODE_API_KEY -p CYAU -e staging | secret-tool store --label 'CloseYourIt Automator' service it.closeyour.automator.opencode account gateway`.
+`AUTOMATOR_OPENCODE_API_KEY` nell'ambiente, se c'è, ha la precedenza. `automator install` copia nella unit
+`AUTOMATOR_WORK_ENGINE`, `AUTOMATOR_OPENCODE_BASE_URL` e `AUTOMATOR_OPENCODE_MODEL` se la shell li ha, mai la chiave;
+`doctor` dice se modello e chiave ci sono. Con l'indirizzo impostato il
+modello OpenRouter nominato dal server si ignora e la sandbox raggiunge solo il gateway, non OpenRouter. OpenCode è
 configurato per chiedere prima di ogni azione: un comando passa dalle regole dei comandi e dagli stessi hook di
 Claude, una modifica dal controllo della cartella del ticket; letture e ricerche passano, ogni altra richiesta (rete,
 sottoagenti, tipi sconosciuti, richieste illeggibili) si rifiuta, e si concede sempre una volta sola. Le decisioni

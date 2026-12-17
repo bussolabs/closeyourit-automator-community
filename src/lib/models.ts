@@ -34,4 +34,9 @@ export function workEngineFrom(value: string | undefined): 'claude' | 'codex' | 
 // OpenCode session without a named model does not start, rather than run on a model nobody chose.
 export const OPENCODE_WORK_MODEL = process.env.AUTOMATOR_OPENCODE_MODEL?.trim() || undefined
 
+// CYAU-288 — the OpenAI-compatible address (with /v1) of the models served on the DGX Spark boxes. When a machine
+// names it, OpenCode works there, with the machine's model and AUTOMATOR_OPENCODE_API_KEY, at no per-token cost;
+// without it, OpenCode reaches OpenRouter with the organization key.
+export const OPENCODE_LOCAL_BASE_URL = process.env.AUTOMATOR_OPENCODE_BASE_URL?.trim() || undefined
+
 export const LOCAL_WORK_ENGINE = workEngineFrom(process.env.AUTOMATOR_WORK_ENGINE)

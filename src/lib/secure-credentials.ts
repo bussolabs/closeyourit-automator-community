@@ -9,6 +9,8 @@ const VAULT_SECRET_ACCOUNT = 'service-account'
 const CLAUDE_SECRET_SERVICE = 'it.closeyour.automator.claude'
 const ORGANIZATION_SECRET_ACCOUNT = 'organization'
 const OPENROUTER_SECRET_SERVICE = 'it.closeyour.automator.openrouter'
+const OPENCODE_SECRET_SERVICE = 'it.closeyour.automator.opencode'
+const OPENCODE_GATEWAY_ACCOUNT = 'gateway'
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
 
 export interface SecureCredentialsConfig {
@@ -220,4 +222,15 @@ export function clearOpenrouterCredential(
   command: CredentialCommand = defaultCommand,
 ): boolean {
   return clearCredential(OPENROUTER_SECRET_SERVICE, ORGANIZATION_SECRET_ACCOUNT, command)
+}
+
+/**
+ * CYAU-288: the machine's key for the local model gateway. The operator stores it with `secret-tool store` (service
+ * it.closeyour.automator.opencode, account gateway): the automator only reads it, so it never sits in the unit file.
+ */
+export function loadOpencodeGatewayCredential(
+  command: CredentialCommand = defaultCommand,
+): string | undefined {
+  const token = loadCredential(OPENCODE_SECRET_SERVICE, OPENCODE_GATEWAY_ACCOUNT, command)
+  return token && !/\s/.test(token) ? token : undefined
 }

@@ -273,6 +273,27 @@ describe('install', () => {
       expect(passed.env).not.toHaveProperty('AUTOMATOR_REVIEW_READS_CODE')
     })
 
+    it('saves the OpenCode work engine, gateway address and model from the install shell, never its key (CYAU-288)', async () => {
+      process.env.AUTOMATOR_WORK_ENGINE = 'opencode'
+      process.env.AUTOMATOR_OPENCODE_BASE_URL = 'https://ai.example.test/v1'
+      process.env.AUTOMATOR_OPENCODE_MODEL = 'vlm-fast'
+      process.env.AUTOMATOR_OPENCODE_API_KEY = 'sk-local-test'
+      try {
+        await run(Install, ['--playbook', '/tmp/pb.yml'])
+      } finally {
+        delete process.env.AUTOMATOR_WORK_ENGINE
+        delete process.env.AUTOMATOR_OPENCODE_BASE_URL
+        delete process.env.AUTOMATOR_OPENCODE_MODEL
+        delete process.env.AUTOMATOR_OPENCODE_API_KEY
+      }
+
+      const passed = fake.manager.install.mock.calls[0][0] as {env: Record<string, string>}
+      expect(passed.env.AUTOMATOR_WORK_ENGINE).toBe('opencode')
+      expect(passed.env.AUTOMATOR_OPENCODE_BASE_URL).toBe('https://ai.example.test/v1')
+      expect(passed.env.AUTOMATOR_OPENCODE_MODEL).toBe('vlm-fast')
+      expect(passed.env).not.toHaveProperty('AUTOMATOR_OPENCODE_API_KEY')
+    })
+
     it('saves the cleanup switch only when it holds the cleanup back (CYAU-365)', async () => {
       process.env.AUTOMATOR_CLEANUP = 'dry-run'
       try {

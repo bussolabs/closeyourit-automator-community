@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [0.81.1] - 2026-12-18
+
+### Fixed
+
+- **Copia pubblica di nuovo pubblicata.** L'esempio dell'indirizzo del gateway nel README usa un nome generico, così l'esportazione pubblica non si ferma più. (CYAU-288)
+- **Doctor non segnala più un falso blocco di OpenCode.** Sul gateway locale la chiave OpenRouter serve solo alle riletture: il messaggio non dice più che OpenCode non può lavorare. (CYAU-288)
+
+## [0.81.0] - 2026-12-18
+
+### Added
+
+- **Chiave del modello locale nel portachiavi.** La chiave del gateway DGX si legge dal Secret Service della macchina e `install` conserva motore, indirizzo e modello OpenCode nella unit. (CYAU-288)
+
+## [0.80.0] - 2026-12-17
+
+### Added
+
+- **OpenCode lavora con il modello locale dei DGX Spark.** Con `AUTOMATOR_OPENCODE_BASE_URL`, `AUTOMATOR_OPENCODE_MODEL` e `AUTOMATOR_OPENCODE_API_KEY` la macchina usa il modello servito sugli Spark, senza costo a token, al posto di OpenRouter. (CYAU-288)
+
 ## [0.79.0] - 2026-12-17
 
 ### Added

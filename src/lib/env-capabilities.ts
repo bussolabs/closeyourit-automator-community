@@ -34,6 +34,8 @@ export const CYI_AUTH_ENV = 'CLOSEYOURIT_TOKEN'
 const RETIRED_VAULT_TOKEN_ENV = ['DOP', 'PLER_TOKEN'].join('')
 /** CYAU-228 — the organization's OpenRouter key: only the confined OpenCode review receives it. */
 export const OPENROUTER_KEY_ENV = 'OPENROUTER_API_KEY'
+/** CYAU-288 — the key of the local model gateway (DGX Spark): only the OpenCode work session receives it. */
+export const OPENCODE_LOCAL_KEY_ENV = 'AUTOMATOR_OPENCODE_API_KEY'
 
 /** CYAU-248 — the variables gh reads a token from: only the server-minted ticket token may fill them. */
 export const GITHUB_TOKEN_ENV = 'GH_TOKEN'
@@ -42,7 +44,7 @@ export const CI_TEMPLATES_TOKEN_ENV = 'CI_TEMPLATES_TOKEN'
 const GITHUB_TOKEN_ENVS = [GITHUB_TOKEN_ENV, 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] as const
 
 export const MANAGED_SECRET_ENV = [
-  ...CLAUDE_LOCAL_AUTH_ENV, RETIRED_VAULT_TOKEN_ENV, CYI_AUTH_ENV, OPENROUTER_KEY_ENV, ...GITHUB_TOKEN_ENVS, CI_TEMPLATES_TOKEN_ENV,
+  ...CLAUDE_LOCAL_AUTH_ENV, RETIRED_VAULT_TOKEN_ENV, CYI_AUTH_ENV, OPENROUTER_KEY_ENV, OPENCODE_LOCAL_KEY_ENV, ...GITHUB_TOKEN_ENVS, CI_TEMPLATES_TOKEN_ENV,
 ] as const
 
 const managedSecretEnv = new Set<string>(MANAGED_SECRET_ENV)

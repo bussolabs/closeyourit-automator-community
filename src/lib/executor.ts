@@ -824,7 +824,7 @@ function prepareAcpSession(action: AcpActionT, settingsPath: string, cwd: string
   const model = profile.model(action)
   if (!model) throw new Error(`${profile.id}: no model named for this session (server work_model or AUTOMATOR_OPENCODE_MODEL)`)
   const credential = profile.credential()
-  if (!credential) throw new Error(`${profile.id}: the organization key is not on this machine`)
+  if (!credential) throw new Error(`${profile.id}: the model provider key is not on this machine`)
   const hooks = acpGuardrailHooks(settingsPath, action, cwd)
   ensureAcpStateDirs(profile)
   return {prompt: acpPrompt(action), env: profile.env({model, credential}), hooks}

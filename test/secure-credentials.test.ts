@@ -6,6 +6,7 @@ import {
   loadClaudeCredential,
   saveClaudeCredential,
   loadHostCredential,
+  loadOpencodeGatewayCredential,
   loadVaultCredential,
   persistableSecrets,
   saveHostCredential,
@@ -177,5 +178,25 @@ describe('organization Claude credential in the credential store (CYAU-224)', ()
     const command = vi.fn<CredentialCommand>(() => ({status: 0, stdout: 'garbage\n', stderr: ''}))
 
     expect(loadClaudeCredential(command)).toBeUndefined()
+  })
+})
+
+describe('OpenCode gateway key in the credential store (CYAU-288)', () => {
+  it('reads it under its own service, as the operator stored it', () => {
+    const command = vi.fn<CredentialCommand>(() => ({status: 0, stdout: 'sk-gateway-stored\n', stderr: ''}))
+
+    expect(loadOpencodeGatewayCredential(command)).toBe('sk-gateway-stored')
+    expect(command).toHaveBeenCalledWith('/usr/bin/secret-tool',
+      ['lookup', 'service', 'it.closeyour.automator.opencode', 'account', 'gateway'])
+  })
+
+  it('reads an empty, multi-line or missing value as missing', () => {
+    for (const result of [
+      {status: 0, stdout: '\n', stderr: ''},
+      {status: 0, stdout: 'one\ntwo\n', stderr: ''},
+      {status: 1, stdout: '', stderr: 'no'},
+    ]) {
+      expect(loadOpencodeGatewayCredential(vi.fn<CredentialCommand>(() => result))).toBeUndefined()
+    }
   })
 })

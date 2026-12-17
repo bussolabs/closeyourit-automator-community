@@ -120,6 +120,10 @@ export default class Install extends BaseCommand {
       ...(process.env.AUTOMATOR_TESTER === '1' ? {AUTOMATOR_TESTER: '1'} : {}),
       // CYAU-365: only the values that hold the cleanup back are kept; the default removes.
       ...(cleanupMode() === 'on' ? {} : {AUTOMATOR_CLEANUP: cleanupMode()}),
+      // CYAU-288: OpenCode on the local model gateway. Its key is not copied: it stays in the credential store.
+      ...(process.env.AUTOMATOR_WORK_ENGINE ? {AUTOMATOR_WORK_ENGINE: process.env.AUTOMATOR_WORK_ENGINE} : {}),
+      ...(process.env.AUTOMATOR_OPENCODE_BASE_URL ? {AUTOMATOR_OPENCODE_BASE_URL: process.env.AUTOMATOR_OPENCODE_BASE_URL} : {}),
+      ...(process.env.AUTOMATOR_OPENCODE_MODEL ? {AUTOMATOR_OPENCODE_MODEL: process.env.AUTOMATOR_OPENCODE_MODEL} : {}),
     }
 
     const manager = serviceManager(platform)

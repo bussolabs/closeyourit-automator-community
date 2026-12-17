@@ -15,9 +15,10 @@ import {
   resolveClaudeReviewCredential,
   type ClaudeReviewCredential,
 } from '../lib/claude-review-credential'
-import {CLAUDE_LOCAL_AUTH_ENV} from '../lib/env-capabilities'
+import {CLAUDE_LOCAL_AUTH_ENV, OPENCODE_LOCAL_KEY_ENV} from '../lib/env-capabilities'
 import {orgClaudeCredential} from '../lib/org-claude-credential'
 import {orgOpenrouterKey} from '../lib/org-openrouter-credential'
+import {opencodeGatewayKey} from '../lib/acp-agents'
 import {checkPrivateServer, privateServerMessage} from '../lib/private-server'
 import {resolveReviewerRuntime} from '../lib/review-execution'
 import {adoptServiceGuardrailEnv, serviceManager} from '../lib/service'
@@ -25,7 +26,7 @@ import {readLastHang, type HangReport} from '../lib/hang-watchdog'
 import {loadSecrets, type Secrets} from '../lib/config'
 import {machineRepositoryProtection, type Protection, type ProtectionReport} from '../lib/repo-protection'
 import {postgresReport, type PostgresReport} from '../lib/postgres-readiness'
-import {LOCAL_WORK_ENGINE, OPENCODE_WORK_MODEL} from '../lib/models'
+import {LOCAL_WORK_ENGINE, OPENCODE_LOCAL_BASE_URL, OPENCODE_WORK_MODEL} from '../lib/models'
 
 export default class Doctor extends BaseCommand {
   static description = 'Verifica CLI e runtime agente (claude/codex) prima di avviare il servizio'
@@ -138,15 +139,24 @@ export default class Doctor extends BaseCommand {
       // CYAU-228 — OpenCode reviews with the organization's OpenRouter key and nothing else: say whether it is here.
       // CYAU-288 — on a machine set to work with OpenCode the same key is what lets it work.
       const opencodeWorks = LOCAL_WORK_ENGINE === 'opencode'
+      // On the local gateway OpenCode works without OpenRouter: the key only decides its reviews.
+      const worksOnOpenrouter = opencodeWorks && !OPENCODE_LOCAL_BASE_URL
       if (deps.find((dep) => dep.name === 'opencode')?.present) {
         this.log('')
         this.log(orgOpenrouterKey()
-          ? `OpenCode can ${opencodeWorks ? 'work and ' : ''}review: the organization OpenRouter key is on this machine.`
+          ? `OpenCode can ${worksOnOpenrouter ? 'work and ' : ''}review: the organization OpenRouter key is on this machine.`
           : `⚠ OpenCode is installed but the organization OpenRouter key is not on this machine, so OpenCode `
-            + `${opencodeWorks ? 'cannot work and its reviews' : 'reviews'} will be unavailable. `
+            + `${worksOnOpenrouter ? 'cannot work and its reviews' : 'reviews'} will be unavailable. `
             + 'The owner sets it in CloseYourIt → Agents → OpenRouter key.')
       }
-      if (opencodeWorks && !OPENCODE_WORK_MODEL) {
+      if (opencodeWorks && OPENCODE_LOCAL_BASE_URL) {
+        this.log('')
+        this.log(OPENCODE_WORK_MODEL && opencodeGatewayKey()
+          ? `OpenCode works with ${OPENCODE_WORK_MODEL} on the local gateway ${OPENCODE_LOCAL_BASE_URL}.`
+          : `⚠ OpenCode works on the local gateway ${OPENCODE_LOCAL_BASE_URL} but AUTOMATOR_OPENCODE_MODEL is missing `
+            + `from the service environment or the gateway key is not on this machine (${OPENCODE_LOCAL_KEY_ENV} or the `
+            + 'credential store, service it.closeyour.automator.opencode, account gateway), so its sessions do not start.')
+      } else if (opencodeWorks && !OPENCODE_WORK_MODEL) {
         this.log('')
         this.log('OpenCode works with the model the server names for each ticket; set AUTOMATOR_OPENCODE_MODEL in the '
           + 'service environment for tickets that arrive without one, otherwise those sessions do not start.')
