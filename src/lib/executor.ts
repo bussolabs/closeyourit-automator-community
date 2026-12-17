@@ -27,7 +27,7 @@ import {activeManagedGuardrailPaths} from './managed-service'
 import {redactSecrets, redactSecretsAtTruncation} from './secret-redaction'
 import {runGuardedGit} from './ticket-repo-guard'
 import {RUBY_VERSION_FILE_ENV} from './repo-tools'
-import {CYI_AUTH_ENV, GITHUB_TOKEN_ENV, isManagedSecretEnv, type SecretCapabilities} from './env-capabilities'
+import {CI_TEMPLATES_TOKEN_ENV, CYI_AUTH_ENV, GITHUB_TOKEN_ENV, isManagedSecretEnv, type SecretCapabilities} from './env-capabilities'
 import {sharedVmContainmentBackend, vmContainmentInstalled} from './vm-containment'
 import {claudeAuthEnv} from './org-claude-credential'
 import {
@@ -88,6 +88,21 @@ const DANGEROUS_ENV = [
   'GIT_DIFF_OPTS', 'GIT_PAGER', 'GIT_EDITOR', 'GIT_SEQUENCE_EDITOR', 'GIT_ASKPASS', 'GIT_PROXY_COMMAND',
   'CLAUDE_CODE_SAFE_MODE', 'CLAUDE_CODE_SIMPLE',
 ] as const
+
+/**
+ * CYRA-1356 — git answers for the private ci-templates repository with its read-only token, never the ticket's one.
+ * The empty helper drops the gh helper for that URL only; the token is read from the environment, never written here.
+ */
+const CI_TEMPLATES_CREDENTIAL_HELPER =
+  '!f() { test "$1" = get || exit 0; test -n "$CI_TEMPLATES_TOKEN" || exit 0; ' +
+  'echo username=x-access-token; echo "password=$CI_TEMPLATES_TOKEN"; }; f'
+const CI_TEMPLATES_GIT_CONFIG: ReadonlyArray<readonly [string, string]> = [
+  ['credential.https://github.com.useHttpPath', 'true'],
+  ...['https://github.com/bussolabs/ci-templates', 'https://github.com/bussolabs/ci-templates.git'].flatMap((url) => [
+    [`credential.${url}.helper`, ''] as const,
+    [`credential.${url}.helper`, CI_TEMPLATES_CREDENTIAL_HELPER] as const,
+  ]),
+]
 
 export interface BuiltCommand {
   cmd: string
@@ -240,6 +255,9 @@ export function actionSecretEnv(
   if (agent && capabilities.githubToken) {
     env[GITHUB_TOKEN_ENV] = capabilities.githubToken
     env.GH_CONFIG_DIR = path.join(os.tmpdir(), 'closeyourit-automator-gh')
+  }
+  if ((action.type === 'claude' || action.type === 'codex') && capabilities.ciTemplatesToken) {
+    env[CI_TEMPLATES_TOKEN_ENV] = capabilities.ciTemplatesToken
   }
   return env
 }
@@ -925,6 +943,13 @@ export async function runAction(name: string, action: Action, ctx: RunContext): 
   env.GIT_CONFIG_VALUE_2 = AUTOMATOR_GIT_IDENTITY.name
   env.GIT_CONFIG_KEY_3 = 'user.email'
   env.GIT_CONFIG_VALUE_3 = AUTOMATOR_GIT_IDENTITY.email
+  if (env[CI_TEMPLATES_TOKEN_ENV]) {
+    CI_TEMPLATES_GIT_CONFIG.forEach(([key, value], index) => {
+      env[`GIT_CONFIG_KEY_${4 + index}`] = key
+      env[`GIT_CONFIG_VALUE_${4 + index}`] = value
+    })
+    env.GIT_CONFIG_COUNT = String(4 + CI_TEMPLATES_GIT_CONFIG.length)
+  }
   const timeoutMs = (action.timeout ?? DEFAULT_TIMEOUT_S) * 1000
   let containment: StrongContainmentHandle | undefined
   if (action.containment === 'strong') {

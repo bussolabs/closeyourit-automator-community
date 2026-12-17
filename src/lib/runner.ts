@@ -1466,7 +1466,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
             }
           }
           // A fresh token per session: it lasts one hour, the same as the phase cap. CYAU-325: checked against the phase.
-          const githubToken = !replay && claimedTicket && opts.githubToken
+          const githubTokens = !replay && claimedTicket && opts.githubToken
             ? await opts.githubToken(claimedTicket, workflowDelivery?.executionPhase)
             : undefined
           if (!replay && history && (engine === 'claude' || engine === 'codex')) history.start(engine)
@@ -1479,7 +1479,7 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
             testSlot: claimedTicket ? testSlotFor(claimedTicket) : undefined,
             now: opts.now,
             spawn: opts.spawn,
-            secrets: githubToken ? {...opts.secrets, githubToken} : opts.secrets,
+            secrets: githubTokens ? {...opts.secrets, ...githubTokens} : opts.secrets,
             clock: opts.clock,
             signal: opts.signal,
             authorizedCwd: sessionCwd,

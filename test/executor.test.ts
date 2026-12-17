@@ -1466,6 +1466,43 @@ describe('actionSecretEnv — GitHub token of the ticket (CYAU-248)', () => {
   })
 })
 
+// CYRA-1356 — the read-only token of the private ci-templates repository, used by git for that repository only.
+describe('ci-templates read token (CYRA-1356)', () => {
+  const ctx = (spawn: SpawnFn, extra?: Record<string, unknown>) => ({playbookDir: '/pb', logDir: dir, now, spawn, authorizeCwd: (cwd: string) => cwd, resolveExecutable: (cmd: string) => `/trusted/${cmd}`, ...extra})
+
+  function sessionAction(type: 'claude' | 'shell') {
+    return PlaybookSchema.parse({
+      version: 1,
+      actions: {a: {schedule: 'every 1m', type, run: type === 'shell' ? 'echo x' : 'prompt'}},
+    }).actions.a
+  }
+
+  it('reaches the agent sessions only, and never comes from the service environment', () => {
+    expect(actionSecretEnv(sessionAction('claude'), {ciTemplatesToken: 'github_pat_ci'}, {}).CI_TEMPLATES_TOKEN).toBe('github_pat_ci')
+    expect(actionSecretEnv(sessionAction('shell'), {ciTemplatesToken: 'github_pat_ci'}, {}).CI_TEMPLATES_TOKEN).toBeUndefined()
+    expect(isManagedSecretEnv('CI_TEMPLATES_TOKEN')).toBe(true)
+  })
+
+  it('routes git credentials for ci-templates to that token, after the fixed git config', async () => {
+    const {spawn, calls} = makeSpawn({code: 0})
+    await runAction('a', action({type: 'claude', run: 'x'}), ctx(spawn, {secrets: {ciTemplatesToken: 'github_pat_ci'}}))
+    const env = calls[0].opts.env
+    const count = Number(env.GIT_CONFIG_COUNT)
+    const entries = Array.from({length: count}, (_, i) => [env[`GIT_CONFIG_KEY_${i}`], env[`GIT_CONFIG_VALUE_${i}`]])
+    expect(entries.slice(0, 2)).toEqual([['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false']])
+    expect(entries).toContainEqual(['credential.https://github.com.useHttpPath', 'true'])
+    const helpers = entries.filter(([key]) => key === 'credential.https://github.com/bussolabs/ci-templates.helper')
+    expect(helpers.map(([, value]) => value)).toEqual(['', expect.stringContaining('$CI_TEMPLATES_TOKEN')])
+    expect(entries.flat().join(' ')).not.toContain('github_pat_ci')
+  })
+
+  it('leaves the git config alone without the token', async () => {
+    const {spawn, calls} = makeSpawn({code: 0})
+    await runAction('a', action({type: 'claude', run: 'x'}), ctx(spawn))
+    expect(calls[0].opts.env.GIT_CONFIG_COUNT).toBe('4')
+  })
+})
+
 // CYAU-282 — Claude's stream-json narration: events go to the caller, stdout keeps only the result line.
 describe('runAction with stream events', () => {
   const ctx = (spawn: SpawnFn, extra?: Record<string, unknown>) => ({

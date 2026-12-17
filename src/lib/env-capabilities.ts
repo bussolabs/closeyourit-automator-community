@@ -11,6 +11,8 @@ export interface SecretCapabilities {
   cyiAuth?: string
   /** CYAU-248 — GitHub token valid one hour for the repository of the ticket being worked, minted by the server. */
   githubToken?: string
+  /** CYRA-1356 — read-only token of the private bussolabs/ci-templates repository, served by the server. */
+  ciTemplatesToken?: string
 }
 
 /**
@@ -35,10 +37,12 @@ export const OPENROUTER_KEY_ENV = 'OPENROUTER_API_KEY'
 
 /** CYAU-248 — the variables gh reads a token from: only the server-minted ticket token may fill them. */
 export const GITHUB_TOKEN_ENV = 'GH_TOKEN'
+/** CYRA-1356 — git reads it through the ci-templates credential helper (executor), for that repository only. */
+export const CI_TEMPLATES_TOKEN_ENV = 'CI_TEMPLATES_TOKEN'
 const GITHUB_TOKEN_ENVS = [GITHUB_TOKEN_ENV, 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] as const
 
 export const MANAGED_SECRET_ENV = [
-  ...CLAUDE_LOCAL_AUTH_ENV, RETIRED_VAULT_TOKEN_ENV, CYI_AUTH_ENV, OPENROUTER_KEY_ENV, ...GITHUB_TOKEN_ENVS,
+  ...CLAUDE_LOCAL_AUTH_ENV, RETIRED_VAULT_TOKEN_ENV, CYI_AUTH_ENV, OPENROUTER_KEY_ENV, ...GITHUB_TOKEN_ENVS, CI_TEMPLATES_TOKEN_ENV,
 ] as const
 
 const managedSecretEnv = new Set<string>(MANAGED_SECRET_ENV)

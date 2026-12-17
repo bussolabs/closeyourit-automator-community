@@ -17,7 +17,7 @@ describe('makeGithubTokenFetcher', () => {
     const fetchFn = respond(200, {data: {env: 'GH_TOKEN', token: TOKEN, expires_at: '2026-10-08T20:00:00Z'}})
     const fetcher = makeGithubTokenFetcher(secrets, {fetchFn, log: () => undefined})
 
-    await expect(fetcher('ALEX-78')).resolves.toBe(TOKEN)
+    await expect(fetcher('ALEX-78')).resolves.toEqual({githubToken: TOKEN})
     const [url, init] = fetchFn.mock.calls[0]
     expect(url).toBe('https://cyi.test/api/v1/agent_host/github_token')
     expect(init?.method).toBe('POST')
@@ -72,9 +72,9 @@ describe('makeGithubTokenFetcher', () => {
       metadata: 'read', contents: 'write', pull_requests: 'write', checks: 'read', statuses: 'read', actions: 'read',
     }}})
 
-    await expect(makeGithubTokenFetcher(secrets, {fetchFn, log})('ALEX-78', 'autopilot')).resolves.toBe(TOKEN)
+    await expect(makeGithubTokenFetcher(secrets, {fetchFn, log})('ALEX-78', 'autopilot')).resolves.toEqual({githubToken: TOKEN})
     await expect(makeGithubTokenFetcher(secrets, {fetchFn: respond(200, {data: {token: TOKEN, permissions: {contents: 'read'}}}), log})(
-      'ALEX-78', 'triage')).resolves.toBe(TOKEN)
+      'ALEX-78', 'triage')).resolves.toEqual({githubToken: TOKEN})
     expect(log).not.toHaveBeenCalled()
   })
 
@@ -82,7 +82,7 @@ describe('makeGithubTokenFetcher', () => {
     const log = vi.fn()
     const fetchFn = respond(200, {data: {env: 'GH_TOKEN', token: TOKEN, expires_at: '2026-10-08T20:00:00Z'}})
 
-    await expect(makeGithubTokenFetcher(secrets, {fetchFn, log})('ALEX-78', 'autopilot')).resolves.toBe(TOKEN)
+    await expect(makeGithubTokenFetcher(secrets, {fetchFn, log})('ALEX-78', 'autopilot')).resolves.toEqual({githubToken: TOKEN})
     expect(log).toHaveBeenCalledWith(
       'github token: permissions not declared by the server for ALEX-78 (autopilot), token given unchecked')
   })
@@ -91,6 +91,22 @@ describe('makeGithubTokenFetcher', () => {
     expect(excessGithubPermissions({contents: 'read', metadata: 'read'})).toEqual([])
     expect(excessGithubPermissions({contents: 'write', pull_requests: 'write'})).toEqual(['contents:write', 'pull_requests:write'])
     expect(excessGithubPermissions({contents: 'superuser', checks: 3}, 'autopilot')).toEqual(['checks:?', 'contents:superuser'])
+  })
+
+  // CYRA-1356 — ci-templates is private: the server adds a second, read-only token for that repository only.
+  it('passes on the ci-templates token next to the ticket token', async () => {
+    const ciToken = `github_pat_${'Ab1_'.repeat(20)}`
+    const fetchFn = respond(200, {data: {env: 'GH_TOKEN', token: TOKEN, ci_templates: {env: 'CI_TEMPLATES_TOKEN', token: ciToken}}})
+
+    await expect(makeGithubTokenFetcher(secrets, {fetchFn, log: () => undefined})('ALEX-78', 'triage'))
+      .resolves.toEqual({githubToken: TOKEN, ciTemplatesToken: ciToken})
+  })
+
+  it('drops a ci-templates token that does not look like one', async () => {
+    const fetchFn = respond(200, {data: {token: TOKEN, ci_templates: {token: 'not-a-token'}}})
+
+    await expect(makeGithubTokenFetcher(secrets, {fetchFn, log: () => undefined})('ALEX-78', 'triage'))
+      .resolves.toEqual({githubToken: TOKEN})
   })
 
   it('does not call the server without a host identity', async () => {

@@ -9,7 +9,10 @@ import {type ExecutionPhase} from './phase-profile'
  * Asked outside the sandbox with the host token, once per session. Any failure gives no token: the session
  * still runs, and the push fails as before instead of the session not starting.
  */
-export type GithubTokenFetcher = (ticket: string, phase?: ExecutionPhase) => Promise<string | undefined>
+export type GithubTokenFetcher = (ticket: string, phase?: ExecutionPhase) => Promise<SessionGithubTokens | undefined>
+
+/** The ticket's token, plus the read-only ci-templates token when the server serves one (CYRA-1356). */
+export type SessionGithubTokens = {githubToken: string; ciTemplatesToken?: string}
 
 type Level = 'read' | 'write'
 type PermissionTable = Readonly<Record<string, Level>>
@@ -52,6 +55,16 @@ export function excessGithubPermissions(declared: Record<string, unknown>, phase
 const REQUEST_TIMEOUT_MS = 15_000
 // GitHub's installation tokens are ~390 characters with `.` and `-` today; only the prefix is stable.
 const INSTALLATION_TOKEN = /^ghs_[A-Za-z0-9_.-]{20,1024}$/
+// CYRA-1356 — a fine-grained personal access token, read-only on ci-templates.
+const CI_TEMPLATES_TOKEN = /^github_pat_[A-Za-z0-9_]{20,255}$/
+
+function sessionTokens(token: string, data: {ci_templates?: unknown} | undefined): SessionGithubTokens {
+  const ci = data?.ci_templates as {token?: unknown} | null | undefined
+  const ciToken = ci && typeof ci === 'object' ? ci.token : undefined
+  return typeof ciToken === 'string' && CI_TEMPLATES_TOKEN.test(ciToken)
+    ? {githubToken: token, ciTemplatesToken: ciToken}
+    : {githubToken: token}
+}
 
 export function makeGithubTokenFetcher(
   secrets: Secrets,
@@ -68,18 +81,18 @@ export function makeGithubTokenFetcher(
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       })
       const body = (await res.json().catch(() => null)) as
-        {data?: {token?: unknown; permissions?: unknown}; error?: {code?: unknown}} | null
+        {data?: {token?: unknown; permissions?: unknown; ci_templates?: unknown}; error?: {code?: unknown}} | null
       const token = body?.data?.token
       if (res.ok && typeof token === 'string' && INSTALLATION_TOKEN.test(token)) {
         const declared = body?.data?.permissions
         // CYAU-325 — a server that predates the declaration still gives its token: the log says it went unchecked.
         if (!declared || typeof declared !== 'object' || Array.isArray(declared)) {
           opts.log(`github token: permissions not declared by the server for ${ticket} (${phase ?? 'phase unknown'}), token given unchecked`)
-          return token
+          return sessionTokens(token, body?.data)
         }
 
         const excess = excessGithubPermissions(declared as Record<string, unknown>, phase)
-        if (excess.length === 0) return token
+        if (excess.length === 0) return sessionTokens(token, body?.data)
         opts.log(`github token: withheld for ${ticket} (${phase ?? 'phase unknown'}), permissions beyond the phase: ${excess.join(', ')}`)
         return undefined
       }

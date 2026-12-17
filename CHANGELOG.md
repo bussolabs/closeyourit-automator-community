@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.79.0] - 2026-12-17
+
+### Added
+
+- **Lettura del modello condiviso dei controlli.** Se il server la fornisce, la sessione riceve una chiave in sola lettura per bussolabs/ci-templates e git la usa solo per quel repository. (CYRA-1356)
+
 ## [0.78.0] - 2026-12-17
 
 ### Added

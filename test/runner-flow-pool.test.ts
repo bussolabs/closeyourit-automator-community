@@ -781,7 +781,7 @@ describe('runOnce — atomic queue take-over (CYAU-169)', () => {
       },
     }
     const {claimQueue} = claimSource(['CYAU-1', 'CYAU-2'])
-    const githubToken = vi.fn(async (ticket: string) => (ticket === 'CYAU-2' ? undefined : `token-of-${ticket}`))
+    const githubToken = vi.fn(async (ticket: string) => (ticket === 'CYAU-2' ? undefined : {githubToken: `token-of-${ticket}`}))
 
     await runOnce({
       playbook: playbookWith(['q']), playbookDir: dir, now, ...p,
