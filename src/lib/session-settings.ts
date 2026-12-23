@@ -4,13 +4,25 @@ import {type Action} from './schema'
 
 const RELEASE_AUTHORITY = Symbol('host-issued-release')
 type ReleaseAuthority = {version: string; sha?: string; expiresAt: number}
+const SCRIPTED_RELEASE = Symbol('host-scripted-release')
 
 /** A symbol survives runner object spreads but cannot arrive through JSON, YAML or model output. */
-export function bindReleaseAuthority(action: Action, release?: {version: string; sha?: string}): Action {
+export function bindReleaseAuthority(action: Action, release?: {version: string; sha?: string; scripted?: boolean; approvedHead?: string}): Action {
   if (!release) return action
   return Object.assign({}, action, {[RELEASE_AUTHORITY]: Object.freeze({
     version: release.version, sha: release.sha, expiresAt: Date.now() + (action.timeout ?? 3600) * 1000,
-  })})
+  }), ...(release.scripted ? {[SCRIPTED_RELEASE]: Object.freeze({approvedHead: release.approvedHead})} : {})})
+}
+
+/**
+ * CYAU-382 — the release the machine cuts by itself, without an AI session: only when the server asked for it.
+ * Production tags the commit the server sealed (`sha`); staging merges the one a person or the server approved.
+ */
+export function scriptedRelease(action: Action): {version: string; sha?: string; approvedHead?: string} | undefined {
+  const bound = action as Action & {[RELEASE_AUTHORITY]?: ReleaseAuthority; [SCRIPTED_RELEASE]?: {approvedHead?: string}}
+  const release = bound[RELEASE_AUTHORITY]
+  const asked = bound[SCRIPTED_RELEASE]
+  return asked && release ? {version: release.version, sha: release.sha, approvedHead: asked.approvedHead} : undefined
 }
 
 /** CYAU-342 — the version number the server assigned to this session, as bound above; never read from output. */

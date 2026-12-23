@@ -192,6 +192,8 @@ export interface RunContext {
   platform?: NodeJS.Platform
   /** Kernel backend for `containment: strong` actions; default systemd/cgroup v2 on Linux. */
   strongContainment?: StrongContainmentBackend
+  /** The host's own release script (scripted-release.ts): a shell action that gets the ticket's GitHub and cyi tokens. */
+  releaseScript?: boolean
   /** Optional notification when the strong cleanup exceeds the first deadline; the action stays blocked fail-closed. */
   onContainmentFailure?: () => void
   containmentCleanupMs?: number
@@ -238,6 +240,7 @@ export function actionSecretEnv(
   action: Action,
   capabilities: SecretCapabilities = {},
   inheritedEnv: NodeJS.ProcessEnv = process.env,
+  releaseScript = false,
 ): NodeJS.ProcessEnv {
   // CYAU-224: the organization's credential when set, otherwise the machine's own (inherited) one.
   const env: NodeJS.ProcessEnv = action.type === 'claude' ? claudeAuthEnv(inheritedEnv) : {}
@@ -246,7 +249,8 @@ export function actionSecretEnv(
   // it needed it, it would need a dedicated capability.
   // Without this line the session falls back to the identity `cyi login` left on disk: that of a
   // person, with their permissions and their name in the tickets' audit.
-  const agent = action.type === 'claude' || action.type === 'codex' || action.type === 'acp'
+  // The release script the host starts by itself is the one shell action that receives them.
+  const agent = action.type === 'claude' || action.type === 'codex' || action.type === 'acp' || releaseScript
   if (agent && capabilities.cyiAuth) {
     env[CYI_AUTH_ENV] = capabilities.cyiAuth
   }
@@ -901,7 +905,7 @@ export async function runAction(name: string, action: Action, ctx: RunContext): 
   // Managed secrets are never inherited from the terminal/service nor accepted from env.vars: they are first
   // removed and then materialized exclusively by the capability matrix of the current action.
   stripManagedSecretEnv(env)
-  Object.assign(env, actionSecretEnv(action, ctx.secrets))
+  Object.assign(env, actionSecretEnv(action, ctx.secrets, process.env, ctx.releaseScript))
   // CYAU-288 — the ACP agent's config and key, after the secret sanitization: only this session gets them.
   if (acpSession) Object.assign(env, acpSession.env)
   // CYAU-167 — the run's data space. After the capabilities because it is not one: the playbook's `env.vars`

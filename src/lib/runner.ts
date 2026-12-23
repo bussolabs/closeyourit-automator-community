@@ -49,6 +49,7 @@ import {type ExecutionPhase} from './phase-profile'
 import {resolveFlowConcurrency, runFlowPool} from './flow-engine'
 import {type PreflightStop} from './heartbeat'
 import {skillsModeEnabled, updateDrainPath} from './paths'
+import {releaseRuntime} from './scripted-release'
 import {assignedReleaseVersion} from './session-settings'
 import {updateDrainPending} from './update-drain'
 import {describeRuntimeFailure, isRuntimeCredentialFailure} from './runtime-failure'
@@ -1471,7 +1472,8 @@ export async function runOnce(opts: RunOnceOptions): Promise<RunOnceResult> {
             : undefined
           if (!replay && history && (engine === 'claude' || engine === 'codex')) history.start(engine)
           pulse?.open()
-          execution = await executeRuntime(replay ? reviewReplay(runtime, replay) : runtime, name, attemptAction, {
+          execution = await executeRuntime(replay ? reviewReplay(runtime, replay)
+            : releaseRuntime(runtime, shellRuntime, workflowDelivery, attemptAction, claimedTicket), name, attemptAction, {
             playbookDir: opts.playbookDir,
             logDir: opts.logDir,
             logName,

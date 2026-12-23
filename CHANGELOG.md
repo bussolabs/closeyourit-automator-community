@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.82.0] - 2026-12-23
+
+### Added
+
+- **Rilasci senza AI.** Nei progetti che lo accendono la macchina lancia da sola gli script dei rilasci di prova e di produzione. Se lo script non riesce, apre la sessione di sempre. (CYAU-382)
+
 ## [0.81.1] - 2026-12-18
 
 ### Fixed

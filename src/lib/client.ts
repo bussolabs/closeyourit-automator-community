@@ -299,7 +299,7 @@ export interface Lease {
    * number and decided on its own which digit to change. Two runs of the same project
    * releasing together picked the same name, and the second publication was rejected.
    */
-  release?: {version: string; sha?: string}
+  release?: {version: string; sha?: string; scripted?: boolean}
   /** CYAU-329 — the server asks this machine to try the plan's browser proofs on staging before the production tag. */
   browser_proof?: boolean
   /** CYAU-329 — the project's choice for the Tester. Missing from a server that does not send it: the machine decides alone. */
@@ -550,6 +550,8 @@ function parseLease(body: unknown): Lease | null {
     lease.release = {version: versione}
     const sha = release?.sha
     if (typeof sha === 'string' && /^[0-9a-f]{40}$/u.test(sha)) lease.release.sha = sha
+    // CYAU-382 — only a literal `true`: the machine then runs the release script itself.
+    if (d.scripted_release === true) lease.release.scripted = true
   }
   return lease
 }

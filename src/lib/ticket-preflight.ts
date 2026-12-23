@@ -235,7 +235,7 @@ export type TicketLeaseAcquireResult =
       workModel?: string;
       // CYRA-621: the version number (and the code point for the final one) decided by the server
       // before the phase starts. The machine executes it, does not choose it.
-      release?: {version: string; sha?: string};
+      release?: {version: string; sha?: string; scripted?: boolean};
       // CYAU-329: the server asks for the plan's browser proofs on staging before the production tag.
       browserProof?: boolean;
       // CYAU-329: the project's choice for the Tester (missing = the server did not say).
@@ -421,7 +421,7 @@ function composeEnrichedAction(
   result: TicketPreflightResult,
   validatedSkill: ReturnType<typeof composeSkillInvocation> | undefined,
   profile: PhaseProfile | null,
-  release?: {version: string; sha?: string},
+  release?: {version: string; sha?: string; scripted?: boolean; approvedHead?: string},
   workEngine?: WorkEngine,
   workModel?: string,
   imagesSection?: string,
@@ -2293,7 +2293,9 @@ export function buildTicketPreflight(options: BuildTicketPreflightOptions): Acti
         ? await options.ticketImages(result.ticket, workspace, context.signal).catch(() => undefined)
         : undefined
       const enrichedAction = composeEnrichedAction(action, result as TicketPreflightResult, queueSkill, profile,
-                                                   acquired?.outcome === 'acquired' ? acquired.release : undefined,
+                                                   acquired?.outcome === 'acquired' && acquired.release
+                                                     ? {...acquired.release, ...(frozenScope?.head ? {approvedHead: frozenScope.head.headSha} : {})}
+                                                     : undefined,
                                                    acquired?.outcome === 'acquired' ? acquired.workEngine : undefined,
                                                    acquired?.outcome === 'acquired' ? acquired.workModel : undefined,
                                                    composeTicketImages(ticketImages?.images))
