@@ -213,6 +213,26 @@ describe('buildSupporterPlanPrompt', () => {
   })
 })
 
+// CYAU-383 — the server calls a person for what really changes, so every prompt that judges work asks for it.
+describe('the reserved changes', () => {
+  it('are asked for on plans and on questions', () => {
+    for (const prompt of [buildSupporterPlanPrompt(planRound), buildSupporterPrompt(round)]) {
+      expect(prompt).toContain('Always send reserved_changes')
+      expect(prompt).toContain('"reserved_changes":[]')
+    }
+  })
+
+  it('reach the server as declared, also when none', () => {
+    const read = (reserved_changes: unknown) => parseSupporterPlanVerdict(JSON.stringify({verdict: {...verdict, reserved_changes}}))
+    expect(read(['money'])?.reserved_changes).toEqual(['money'])
+    expect(read([])?.reserved_changes).toEqual([])
+  })
+
+  it('stay missing when the session does not send a list', () => {
+    expect(parseSupporterPlanVerdict(JSON.stringify({verdict: {...verdict, reserved_changes: 'none'}}))).not.toHaveProperty('reserved_changes')
+  })
+})
+
 describe('parseSupporterPlanVerdict', () => {
   it('reads the verdict object, even after prose', () => {
     expect(parseSupporterPlanVerdict(`Done reading.\n${JSON.stringify({verdict})}`)).toEqual(verdict)

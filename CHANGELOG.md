@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.82.1] - 2026-12-25
+
+### Fixed
+
+- **Meno piani fermi per una parola.** Chi controlla un piano o risponde a una domanda dichiara se il lavoro cambia davvero soldi, dati personali o accessi, o cancella dati. Il server chiama una persona solo in quei casi. (CYAU-383)
+
 ## [0.82.0] - 2026-12-23
 
 ### Added
