@@ -1119,9 +1119,12 @@ export function defaultWorkspaceGit(
       return folderHasLiveProcesses(dir, {spawn})
     },
     detachWorktree(worktreeDir) {
-      // Same commit, so git never needs to touch a file: uncommitted changes and untracked files stay where they are.
-      const r = runGit(worktreeDir, ['checkout', '--detach', '--quiet'])
-      if (!r.ok) throw new AutomatorError(ErrorCodes.Workspace.gitFailed, `Could not detach the previous worktree`, 1)
+      // Only HEAD moves, onto its own commit: files, index and an open merge stay as they are. CYAU-384 — `checkout
+      // --detach` refuses a folder left in the middle of a merge, and the branch stayed taken for every later attempt.
+      const r = runGit(worktreeDir, ['update-ref', '--no-deref', 'HEAD', 'HEAD'])
+      if (!r.ok) {
+        throw new AutomatorError(ErrorCodes.Workspace.gitFailed, `Could not detach the previous worktree: ${r.stderr.trim()}`, 1)
+      }
     },
     pruneWorktrees(repoDir) {
       const r = runGit(repoDir, ['worktree', 'prune'])

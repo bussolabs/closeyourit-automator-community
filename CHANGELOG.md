@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.82.2] - 2026-12-25
+
+### Fixed
+
+- **Un'unione lasciata a metà non ferma più il ticket.** La cartella di un giro interrotto teneva occupato il ramo e i tentativi dopo fallivano subito. Ora il ramo si libera e i file vecchi restano come erano. (CYAU-384)
+
 ## [0.82.1] - 2026-12-25
 
 ### Fixed
