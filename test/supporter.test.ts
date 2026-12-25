@@ -2,7 +2,7 @@ import {describe, expect, it, vi} from 'vitest'
 import {type Secrets} from '../src/lib/config'
 import {
   buildSupporterReleasePrompt, parseSupporterReleaseVerdict, type SupporterReleaseRound,
-  buildSupporterConsultPrompt, claudeSupporterSandboxArgs, buildSupporterPlanPrompt, buildSupporterPrompt, makeSupporterPass, parseSupporterAnswers,
+  buildSupporterConsultPrompt, claudeSupporterEnvironment, claudeSupporterSandboxArgs, supporterFailureDetail, buildSupporterPlanPrompt, buildSupporterPrompt, makeSupporterPass, parseSupporterAnswers,
   parseSupporterConsultVerdict, parseSupporterPlanVerdict, SUPPORTER_CONSULTS_PER_PASS,
   type SupporterConsultRound, type SupporterPlanRound, type SupporterRound, type SupporterRun,
 } from '../src/lib/supporter'
@@ -648,5 +648,26 @@ describe('claudeSupporterSandboxArgs', () => {
     expect(args.slice(0, 5)).toEqual(['sandbox', '-C', '/repo', '--permission-profile', 'automator-supporter'])
     expect(args).toContain('default_permissions="automator-supporter"')
     expect(args[args.indexOf('--') + 1]).toBe('claude')
+  })
+})
+
+// CYAU-385 — the Claude judge died on every plan: it creates its folder under the system /tmp, read-only in the sandbox.
+describe('claudeSupporterEnvironment', () => {
+  it('keeps the home, the settings and every temporary file inside the only writable folder', () => {
+    expect(claudeSupporterEnvironment('/tmp/s')).toEqual({
+      HOME: '/tmp/s', CLAUDE_CONFIG_DIR: '/tmp/s', CLAUDE_CODE_TMPDIR: '/tmp/s', TMPDIR: '/tmp/s',
+    })
+  })
+})
+
+describe('supporterFailureDetail', () => {
+  it('reports the last line, where the real error is, and not a long warning before it', () => {
+    const warning = `WARNING: proceeding, even though ${'x'.repeat(400)}`
+    expect(supporterFailureDetail({code: 1, stderrTail: `${warning}\nEROFS: read-only file system, mkdir '/tmp/claude-1002'\n\n`}))
+      .toBe("exit 1 EROFS: read-only file system, mkdir '/tmp/claude-1002'")
+  })
+
+  it('falls back to the process error when nothing was printed', () => {
+    expect(supporterFailureDetail({code: null, error: 'ENOENT', stderrTail: ''})).toBe('exit - ENOENT')
   })
 })

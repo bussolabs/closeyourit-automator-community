@@ -621,6 +621,17 @@ export function claudeSupporterSandboxArgs(opts: {
     '--strict-mcp-config', '--mcp-config', JSON.stringify({mcpServers: {}})]
 }
 
+/** CYAU-385 — Claude creates its temporary folder at startup: like in the review, it stays in the only writable one. */
+export function claudeSupporterEnvironment(scratch: string): Record<string, string> {
+  return {HOME: scratch, CLAUDE_CONFIG_DIR: scratch, CLAUDE_CODE_TMPDIR: scratch, TMPDIR: scratch}
+}
+
+/** The last line says why the session stopped: a long warning before it used to fill the whole message. */
+export function supporterFailureDetail(result: {code: number | null; error?: string; stderrTail?: string}): string {
+  const last = (result.stderrTail ?? '').split('\n').map((line) => line.trim()).filter((line) => line !== '').at(-1)
+  return `exit ${result.code ?? '-'} ${last ?? result.error ?? ''}`.trim().slice(0, 300)
+}
+
 /**
  * The real session. Every engine runs confined to the project's checkout: it reads the repository and its own
  * runtime files, writes nothing there and cannot reach the machine's credentials.
@@ -655,7 +666,7 @@ export const runSupporterSession: SupporterRun = async (engine, request) => {
         '-c', 'mcp_servers={}', '-c', 'web_search="disabled"', '-o', out, '-']
     const env = {
       ...buildReviewerEnvironment(engine, process.env, [request.cwd]),
-      ...(claude ? {HOME: scratch, CLAUDE_CONFIG_DIR: scratch} : {}),
+      ...(claude ? claudeSupporterEnvironment(scratch) : {}),
     }
     const result = await runProcessProbe(codex.command, args, {
       cwd: request.cwd, env, input: request.prompt, timeoutMs: request.timeoutMs, signal: request.signal,
@@ -663,7 +674,7 @@ export const runSupporterSession: SupporterRun = async (engine, request) => {
     })
     if (result.aborted || result.timedOut) return {ok: false, detail: result.aborted ? 'cancelled' : 'timed out'}
     if (result.error || result.code !== 0 || result.truncated) {
-      return {ok: false, detail: `exit ${result.code ?? '-'} ${result.error ?? ''} ${result.stderrTail ?? ''}`.trim().slice(0, 300)}
+      return {ok: false, detail: supporterFailureDetail(result)}
     }
     if (!claude) return {ok: true, text: await readFile(out, 'utf8').catch(() => result.stdout)}
     const parsed = JSON.parse(result.stdout) as {result?: unknown}

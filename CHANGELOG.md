@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.82.3] - 2026-12-25
+
+### Fixed
+
+- **Il giudice Claude parte di nuovo.** La macchina che giudica i piani con Claude falliva sempre, perché la cartella temporanea era in sola lettura. Ora il registro mostra anche l'errore vero. (CYAU-385)
+
 ## [0.82.2] - 2026-12-25
 
 ### Fixed
